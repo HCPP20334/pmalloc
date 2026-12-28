@@ -22,3 +22,12 @@ foreach(name bench count ptype_ex)
   target_link_libraries(${name} PRIVATE pmalloc)
 endforeach()
 target_compile_definitions(bench PRIVATE USE_PM)
+
+add_executable(pptr_bench bench/pptr_bench_console.cpp)
+target_link_libraries(pptr_bench PRIVATE pmalloc)
+
+enable_testing()
+add_test(NAME ptype_ex COMMAND ptype_ex)
+# 1 прогон, 4 потока, гонка 500 мс; код 1 = рваное чтение под pin
+add_test(NAME pptr_race COMMAND pptr_bench 1 4 500)
+set_tests_properties(pptr_race PROPERTIES TIMEOUT 300)
