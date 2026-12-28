@@ -14,7 +14,7 @@
 ![MSVC](https://img.shields.io/badge/MSVC-5C2D91?style=flat-square)
 ![clang-cl](https://img.shields.io/badge/clang--cl-262D3A?style=flat-square&logo=llvm&logoColor=white)
 ![GCC](https://img.shields.io/badge/GCC-A42E2B?style=flat-square&logo=gnu&logoColor=white)
-
+[![CI](https://github.com/HCPP20334/pmalloc/actions/workflows/ci.yml/badge.svg)](https://github.com/HCPP20334/pmalloc/actions/workflows/ci.yml)
 ### 📖 [Документация на русском](README_RUS.md) &nbsp;•&nbsp; [Documentation in English](README_EN.md)
 
 </div>
