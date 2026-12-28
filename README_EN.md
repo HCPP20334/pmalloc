@@ -68,7 +68,7 @@ int raw = b.get();           // a copy of the value
 - Decimal only: no `0x`, `0b` or `'`.
 - `_f32` and `_d` need a decimal point: `1.0_f32`.
 - A signed minimum cannot be written with a suffix: use `pmalloc::type<int>{INT_MIN}`.
-- ⚠️ Very long numbers are not checked while parsing: `99999999999999999999_u64` wraps silently.
+- ✅ A number that does not fit in 64 bits is a compile-time error: `99999999999999999999_u64` does not compile.
 
 ### `pmalloc::arr<T, N>`: fixed-size array
 
@@ -107,8 +107,8 @@ Up to 32 elements are stored inline, more go to the heap. `T` must be movable. O
 | `erase` (of at least one element), `clear`, `reset` | ✅ `abort` |
 | copy or move assignment (both vectors) | ✅ `abort` |
 | `push` without reallocation | still valid, as intended |
-| `pop_back` of the referenced element | ✅ `abort`, until the size grows again |
-| `pop_back`, then `push` | ⚠️ `ref` silently reads the **new** element |
+| `pop_back` | ✅ `abort`, even if the size grows again |
+| `pop_back`, then `push` | ✅ `abort` (`pop_back` bumps the generation) |
 | destruction of the vector | ⛔ the check reads a dead object; usually `abort`, not guaranteed |
 
 | | Behavior |
@@ -119,7 +119,7 @@ Up to 32 elements are stored inline, more go to the heap. `T` must be movable. O
 | ⛔ | Writing to `ptr`, `m_len`, `m_capacity`, `m_gen` (they are public) |
 | ⛔ | Modifying the vector in one thread while another reads it |
 
-`reference(i)` accepts any `i`: the check happens in `get()`.
+`reference(i)` checks the index immediately: `i >= size()` is `abort`. The generation check happens in `get()`.
 
 ### `pptr`: object behind a handle
 
@@ -147,7 +147,7 @@ Handles can be copied. After `del` every copy is empty.
 | ⚠️ | A forgotten `del`: leak, the destructor never runs |
 | ⛔ | `h->` or `get()` while another thread may call `del`. Use `pin_guard` |
 | ⛔ | One `handle` object read and written by different threads. Pass copies |
-| ⛔ | `alignof(T)` above 16: alignment is not guaranteed (objects aligned to 256 come out misaligned) |
+| ✅ | Over-aligned types (`alignof(T) > 16`) are aligned correctly up to 32768 bytes; larger alignments fail to allocate and return an empty handle |
 
 - At most 4096 live objects. Each thread keeps up to 8 freed slots for itself, so a multithreaded program may hit the limit earlier.
 - The destructor runs inside `del`, the memory is returned in batches of 512 per thread. `del(h, 0, 1)` returns it immediately.
@@ -175,7 +175,7 @@ Keep pins short: `del` spins while it waits.
 
 ### Outside the safe API
 
-- `pm_malloc`, `pm_free`, `pm_realloc`, `pm_new`, `pm_delete`: raw pointers. Double and foreign frees are not caught.
+- `pm_malloc`, `pm_free`, `pm_realloc`, `pm_new`, `pm_delete`: raw pointers. Double and foreign frees are not caught. `pm_new<T>` honours `alignof(T)` and releases the block if the constructor throws.
 - `str::string`: a fast string, not a protective type. `s[i]` is unchecked, `c_str()` goes stale after a change.
 - `pmalloc::job`: tasks must not throw, a nested `parallel_for` can deadlock.
 
@@ -267,7 +267,8 @@ void* p = pmalloc::pm_malloc_aligned(4096, 128);
 pmalloc::pm_free(p);
 ```
 
-- Alignment must be an integer power of two. Alignments $\le$ `kAlign` (16 bytes) route directly to `pm_malloc`.
+- Alignment must be a non-zero integer power of two; `0` and non-powers of two return `nullptr`. Alignments $\le$ `kAlign` (16 bytes) route directly to `pm_malloc`.
+- `large_alloc` supports alignments up to 32768 bytes (`offset < kSegmentSize`); larger alignments return `nullptr`.
 - Deallocate with standard `pm_free(p)`. `pm_free_aligned` is exported for API parity.
 
 ---
