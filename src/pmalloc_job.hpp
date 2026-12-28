@@ -10,7 +10,7 @@
 #ifdef _WIN32
 #include "pmalloc_win.hpp"
 #else
-#include STR_PMALLOC_HEADER "pmalloc_posix.hpp"
+#include "pmalloc_posix.hpp"
 #endif
 #include <atomic>
 #include <condition_variable>
