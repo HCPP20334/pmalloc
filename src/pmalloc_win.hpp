@@ -961,10 +961,10 @@ inline void *pm_realloc(void *p, std::size_t new_size) noexcept {
 /// kHeader + k*bs (kHeader кратен 64), значит выровнены без смещения указателя.
 inline void *pm_malloc_aligned(std::size_t size,
                                std::size_t alignment) noexcept {
+  if (alignment == 0 || (alignment & (alignment - 1)) != 0)
+    return nullptr;
   if (alignment <= kAlign)
     return pm_malloc(size);
-  if ((alignment & (alignment - 1)) != 0)
-    return nullptr;
   if (size == 0)
     size = 1;
   if (alignment <= 64) {
@@ -1108,12 +1108,16 @@ template <typename T> struct pmallocator_cpp {
 };
 template <typename T, typename... Args>
 [[nodiscard("Warn! ptr no returning!!")]] T *pm_new(Args &&...args) {
-  void *raw = pm_malloc(sizeof(T)); // allocate raw memory
+  void *raw = pm_malloc_aligned(sizeof(T), alignof(T)); // allocate raw memory
   if (!raw)
     return nullptr; // return nullptr if allocation failed
-
-  return new (raw) T(
-      std::forward<Args>(args)...); // placement new: construct object in-place
+  try {
+    return new (raw) T(
+        std::forward<Args>(args)...); // placement new: construct object in-place
+  } catch (...) {
+    pm_free(raw); // constructor threw: release raw memory
+    throw;
+  }
 }
 template <typename T>
 void pm_delete(T *&ptr, uint8_t is_nullptr_set = 0, uint8_t is_collect = 0) {
@@ -1139,6 +1143,7 @@ void pm_delete(T *&ptr, uint8_t is_nullptr_set = 0, uint8_t is_collect = 0) {
 #endif
 #define free_mem(p) pm_free(p)
 #define malloc_mem(p) pm_malloc(p)
+#define malloc_mem_aligned(p, a) pm_malloc_aligned(p, a)
 #define collect_mem() pm_collect()
 struct site {
   void *base;
@@ -1219,9 +1224,8 @@ inline uint32_t get_thread_id() {
 }
 
 inline thread_local uint64_t tls_local_id = 0;
-inline thread_local uint32_t tls_thread_id = get_thread_id();
 inline uint64_t set_id() {
-  return (uint64_t(tls_thread_id) << 32) | uint32_t(++tls_local_id);
+  return (uint64_t(get_thread_id()) << 32) | uint32_t(++tls_local_id);
 }
 
 [[noreturn]] PPTR_COLD inline void report_uaf(uint64_t idx, uint64_t id,
@@ -1314,18 +1318,25 @@ struct tls_cache {
   }
 };
 
-inline thread_local tls_cache tls_free;
+// Function-local thread_local: inline variable with non-trivial TLS init/dtor
+// produces duplicate TLS init symbols across TUs on MinGW/GCC.
+inline tls_cache &tls_free_cache() noexcept {
+  static thread_local tls_cache cache;
+  return cache;
+}
 
 inline uint32_t alloc_slot() {
-  if (tls_free.count > 0) {
-    return tls_free.slots[--tls_free.count];
+  tls_cache &tf = tls_free_cache();
+  if (tf.count > 0) {
+    return tf.slots[--tf.count];
   }
   return ps.pop_slot();
 }
 
 inline void free_slot(uint32_t idx) {
-  if (tls_free.count < tls_cache::cap) {
-    tls_free.slots[tls_free.count++] = idx;
+  tls_cache &tf = tls_free_cache();
+  if (tf.count < tls_cache::cap) {
+    tf.slots[tf.count++] = idx;
     return;
   }
   ps.push_slot(idx);
@@ -1349,9 +1360,12 @@ struct tls_garbage {
   ~tls_garbage() { flush(); }
 };
 
-inline thread_local tls_garbage tls_garb;
+inline tls_garbage &tls_garb() noexcept {
+  static thread_local tls_garbage garb;
+  return garb;
+}
 
-inline void flush_garbage() { tls_garb.flush(); }
+inline void flush_garbage() { tls_garb().flush(); }
 
 template <typename T> struct handle {
   T *p = nullptr;
@@ -1430,7 +1444,7 @@ template <typename T, typename... Args> handle<T> ptr(Args &&...args) {
 
   constexpr size_t alloc_size =
       sizeof(T) < sizeof(void *) ? sizeof(void *) : sizeof(T);
-  void *mem = malloc_mem(alloc_size);
+  void *mem = malloc_mem_aligned(alloc_size, alignof(T));
   if (!mem) {
     free_slot(k);
     return {};
@@ -1481,10 +1495,11 @@ bool del(handle<T> &h, uint8_t is_nullptr_set = 0, uint8_t is_collect = 0) {
   free_slot(static_cast<uint32_t>(h.idx));
 
   void *mem = static_cast<void *>(obj);
-  *static_cast<void **>(mem) = tls_garb.head;
-  tls_garb.head = mem;
+  tls_garbage &garb = tls_garb();
+  *static_cast<void **>(mem) = garb.head;
+  garb.head = mem;
 
-  if (++tls_garb.count >= 512) {
+  if (++garb.count >= 512) {
     flush_garbage();
   }
 
@@ -1598,17 +1613,30 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
             for (std::size_t i = 0; i < n; ++i)
                 std::destroy_at(p + i);
     }
-    // move n elements into raw dst and destroy the sources
-    static void relocate(T* dst, T* src, std::size_t n) noexcept {
+    // move (or copy when move may throw) n elements into raw dst and destroy
+    // the sources; on exception destroys already-built dst elements and
+    // rethrows (sources stay alive, possibly moved-from)
+    static void relocate(T* dst, T* src, std::size_t n) {
         if constexpr (kTrivial) {
             if (n)
                 std::memcpy(dst, src, n * sizeof(T));
         }
         else {
-            for (std::size_t i = 0; i < n; ++i) {
-                std::construct_at(dst + i, std::move(src[i]));
-                std::destroy_at(src + i);
+            std::size_t built = 0;
+            try {
+                for (; built < n; ++built) {
+                    if constexpr (std::is_nothrow_move_constructible_v<T> ||
+                                  !std::is_copy_constructible_v<T>)
+                        std::construct_at(dst + built, std::move(src[built]));
+                    else
+                        std::construct_at(dst + built, src[built]);
+                }
+            } catch (...) {
+                destroy_range(dst, built);
+                throw;
             }
+            for (std::size_t i = 0; i < n; ++i)
+                std::destroy_at(src + i);
         }
     }
     static T* heap_alloc(std::size_t n) noexcept {
@@ -1620,11 +1648,13 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
             std::abort();
         return static_cast<T*>(p);
     }
+    static void heap_dealloc(T* p) noexcept {
+        if (alignof(T) > kAlign) pmalloc::pm_free_aligned(p);
+        else pmalloc::pm_free(p);
+    }
     void heap_free() noexcept {
-        if (on_heap()) {
-            if (alignof(T) > kAlign) pmalloc::pm_free_aligned(ptr);
-            else pmalloc::pm_free(ptr);
-        }
+        if (on_heap())
+            heap_dealloc(ptr);
     }
     void back_to_inline() noexcept {
         heap_free();
@@ -1639,12 +1669,30 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
         heap_free();
         m_gen = ~std::size_t{ 0 };
     }
-    vec_t(const vec_t& other) { *this = other; }
-    vec_t(vec_t&& other) noexcept { *this = std::move(other); }
+    vec_t(const vec_t& other) {
+        try {
+            *this = other;
+        } catch (...) {
+            destroy_range(ptr, m_len);
+            heap_free();
+            throw;
+        }
+    }
+    vec_t(vec_t&& other) noexcept(kTrivial || std::is_nothrow_move_constructible_v<T>) {
+        *this = std::move(other);
+    }
     vec_t(std::initializer_list<T> init) {
-        reserve(init.size());
-        for (const T& v : init)
-            std::construct_at(ptr + m_len++, v);
+        try {
+            reserve(init.size());
+            for (const T& v : init) {
+                std::construct_at(ptr + m_len, v);
+                ++m_len;
+            }
+        } catch (...) {
+            destroy_range(ptr, m_len);
+            heap_free();
+            throw;
+        }
     }
 
     // ---- observers ---------------------------------------------------------
@@ -1658,7 +1706,11 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
     constexpr const T* begin() const noexcept { return ptr; }
     constexpr const T* end() const noexcept { return ptr + m_len; }
 
-    ref reference(std::size_t i = 0) noexcept { return { this, i, m_gen }; }
+    ref reference(std::size_t i = 0) noexcept {
+        if (i >= m_len) [[unlikely]]
+            report_oob(i, m_len, PPTR_RETADDR());
+        return { this, i, m_gen };
+    }
     bool valid(const ref& r) const noexcept {
         return r.v == this && r.gen == m_gen && r.i < m_len;
     }
@@ -1685,19 +1737,24 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
     T& front() noexcept { return (*this)[0]; }
 
     // ---- modifiers ---------------------------------------------------------
-    void reserve(std::size_t new_cap) noexcept {
+    void reserve(std::size_t new_cap) {
         if (new_cap > SIZE_MAX / sizeof(T)) [[unlikely]]
             overflow_TA(PPTR_RETADDR());
         if (new_cap <= m_capacity)
             return;
         T* np = heap_alloc(new_cap);
-        relocate(np, ptr, m_len);
+        try {
+            relocate(np, ptr, m_len);
+        } catch (...) {
+            heap_dealloc(np);
+            throw;
+        }
         heap_free();
         ptr = np;
         m_capacity = new_cap;
         m_gen++;
     }
-    void grow_for_one() noexcept {
+    void grow_for_one() {
         if (m_len == m_capacity) [[unlikely]] {
             if (m_capacity > SIZE_MAX / 2) overflow_TA(PPTR_RETADDR());
             reserve(m_capacity * 2);
@@ -1718,6 +1775,7 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
         if (m_len == 0) [[unlikely]]
             report_oob(0, 0, PPTR_RETADDR());
         std::destroy_at(ptr + --m_len);
+        ++m_gen;
     }
 
     void clear(bool fill_null_memory = 0) noexcept {
@@ -1729,7 +1787,8 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
         m_len = 0;
         m_gen++;
     }
-    void erase(std::size_t index, std::size_t count) noexcept {
+    void erase(std::size_t index, std::size_t count)
+        noexcept(kTrivial || std::is_nothrow_move_assignable_v<T>) {
         if (index > m_len || count > m_len - index) [[unlikely]]
             report_oob(index + count, m_len, PPTR_RETADDR());
         if (count == 0)
@@ -1780,7 +1839,8 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
         m_gen++;
         return *this;
     }
-    vec_t& operator=(vec_t&& other) noexcept {
+    vec_t& operator=(vec_t&& other)
+        noexcept(kTrivial || std::is_nothrow_move_constructible_v<T>) {
         if (this == &other)
             return *this;
         destroy_range(ptr, m_len);
@@ -1830,7 +1890,7 @@ namespace t {
 namespace detail {
 template <std::integral T>
 constexpr bool checked_add(T a, T b, T &res) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
+#if !defined(PM_CHECKED_FALLBACK) && (defined(__GNUC__) || defined(__clang__))
   return __builtin_add_overflow(a, b, &res);
 #else
   if constexpr (std::is_unsigned_v<T>) {
@@ -1849,7 +1909,7 @@ constexpr bool checked_add(T a, T b, T &res) noexcept {
 
 template <std::integral T>
 constexpr bool checked_sub(T a, T b, T &res) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
+#if !defined(PM_CHECKED_FALLBACK) && (defined(__GNUC__) || defined(__clang__))
   return __builtin_sub_overflow(a, b, &res);
 #else
   if constexpr (std::is_unsigned_v<T>) {
@@ -1868,7 +1928,7 @@ constexpr bool checked_sub(T a, T b, T &res) noexcept {
 
 template <std::integral T>
 constexpr bool checked_mul(T a, T b, T &res) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
+#if !defined(PM_CHECKED_FALLBACK) && (defined(__GNUC__) || defined(__clang__))
   return __builtin_mul_overflow(a, b, &res);
 #else
   if (a == 0 || b == 0) {
@@ -2069,15 +2129,30 @@ template <typename T0, typename T1, typename T2> using lst = ptype::tl::list<T0,
 namespace pmalloc::literals {
 
 namespace detail {
+    struct parsed_u64 {
+        unsigned long long value;
+        bool overflow;
+    };
+
     template <unsigned long long Base, char... Cs>
-    constexpr unsigned long long parse_digits() {
+    constexpr parsed_u64 parse_digits() {
+        constexpr unsigned long long umax =
+            std::numeric_limits<unsigned long long>::max();
         unsigned long long result = 0;
-        ((result = result * Base + static_cast<unsigned long long>(Cs - '0')), ...);
-        return result;
+        bool overflow = false;
+        auto add_digit = [&](char c) {
+            unsigned long long d = static_cast<unsigned long long>(c - '0');
+            if (result > (umax - d) / Base)
+                overflow = true;
+            else
+                result = result * Base + d;
+        };
+        (add_digit(Cs), ...);
+        return {result, overflow};
     }
 
     template <char... Cs>
-    constexpr unsigned long long parse_decimal() {
+    constexpr parsed_u64 parse_decimal() {
         static_assert(((Cs >= '0' && Cs <= '9') && ...),
                       "pmalloc literals support plain decimal digits only "
                       "(no hex/octal/binary, no ' digit separators)");
@@ -2087,7 +2162,9 @@ namespace detail {
 } // namespace detail
 template <char... Cs>
 constexpr auto operator""_i8() {
-    constexpr unsigned long long v = detail::parse_decimal<Cs...>();
+    constexpr auto p = detail::parse_decimal<Cs...>();
+    static_assert(!p.overflow, "literal overflow: value does not fit in 64 bits");
+    constexpr unsigned long long v = p.value;
     static_assert(v <= static_cast<unsigned long long>(std::numeric_limits<int8_t>::max()),
                   "literal overflow for type<int8_t>, use a wider suffix");
     return pmalloc::type<int8_t>{static_cast<int8_t>(v)};
@@ -2095,7 +2172,9 @@ constexpr auto operator""_i8() {
 
 template <char... Cs>
 constexpr auto operator""_u8() {
-    constexpr unsigned long long v = detail::parse_decimal<Cs...>();
+    constexpr auto p = detail::parse_decimal<Cs...>();
+    static_assert(!p.overflow, "literal overflow: value does not fit in 64 bits");
+    constexpr unsigned long long v = p.value;
     static_assert(v <= static_cast<unsigned long long>(std::numeric_limits<uint8_t>::max()),
                   "literal overflow for type<uint8_t>, use a wider suffix");
     return pmalloc::type<uint8_t>{static_cast<uint8_t>(v)};
@@ -2103,7 +2182,9 @@ constexpr auto operator""_u8() {
 
 template <char... Cs>
 constexpr auto operator""_i16() {
-    constexpr unsigned long long v = detail::parse_decimal<Cs...>();
+    constexpr auto p = detail::parse_decimal<Cs...>();
+    static_assert(!p.overflow, "literal overflow: value does not fit in 64 bits");
+    constexpr unsigned long long v = p.value;
     static_assert(v <= static_cast<unsigned long long>(std::numeric_limits<int16_t>::max()),
                   "literal overflow for type<int16_t>, use a wider suffix");
     return pmalloc::type<int16_t>{static_cast<int16_t>(v)};
@@ -2111,7 +2192,9 @@ constexpr auto operator""_i16() {
 
 template <char... Cs>
 constexpr auto operator""_u16() {
-    constexpr unsigned long long v = detail::parse_decimal<Cs...>();
+    constexpr auto p = detail::parse_decimal<Cs...>();
+    static_assert(!p.overflow, "literal overflow: value does not fit in 64 bits");
+    constexpr unsigned long long v = p.value;
     static_assert(v <= static_cast<unsigned long long>(std::numeric_limits<uint16_t>::max()),
                   "literal overflow for type<uint16_t>, use a wider suffix");
     return pmalloc::type<uint16_t>{static_cast<uint16_t>(v)};
@@ -2119,7 +2202,9 @@ constexpr auto operator""_u16() {
 
 template <char... Cs>
 constexpr auto operator""_i32() {
-    constexpr unsigned long long v = detail::parse_decimal<Cs...>();
+    constexpr auto p = detail::parse_decimal<Cs...>();
+    static_assert(!p.overflow, "literal overflow: value does not fit in 64 bits");
+    constexpr unsigned long long v = p.value;
     static_assert(v <= static_cast<unsigned long long>(std::numeric_limits<int32_t>::max()),
                   "literal overflow for type<int32_t>, use _i64");
     return pmalloc::type<int32_t>{static_cast<int32_t>(v)};
@@ -2127,7 +2212,9 @@ constexpr auto operator""_i32() {
 
 template <char... Cs>
 constexpr auto operator""_u32() {
-    constexpr unsigned long long v = detail::parse_decimal<Cs...>();
+    constexpr auto p = detail::parse_decimal<Cs...>();
+    static_assert(!p.overflow, "literal overflow: value does not fit in 64 bits");
+    constexpr unsigned long long v = p.value;
     static_assert(v <= static_cast<unsigned long long>(std::numeric_limits<uint32_t>::max()),
                   "literal overflow for type<uint32_t>, use _u64");
     return pmalloc::type<uint32_t>{static_cast<uint32_t>(v)};
@@ -2135,7 +2222,9 @@ constexpr auto operator""_u32() {
 
 template <char... Cs>
 constexpr auto operator""_i64() {
-    constexpr unsigned long long v = detail::parse_decimal<Cs...>();
+    constexpr auto p = detail::parse_decimal<Cs...>();
+    static_assert(!p.overflow, "literal overflow: value does not fit in 64 bits");
+    constexpr unsigned long long v = p.value;
     static_assert(v <= static_cast<unsigned long long>(std::numeric_limits<int64_t>::max()),
                   "literal overflow for type<int64_t>");
     return pmalloc::type<int64_t>{static_cast<int64_t>(v)};
@@ -2143,8 +2232,9 @@ constexpr auto operator""_i64() {
 
 template <char... Cs>
 constexpr auto operator""_u64() {
-    constexpr unsigned long long v = detail::parse_decimal<Cs...>();
-    return pmalloc::type<uint64_t>{static_cast<uint64_t>(v)};
+    constexpr auto p = detail::parse_decimal<Cs...>();
+    static_assert(!p.overflow, "literal overflow for type<uint64_t>");
+    return pmalloc::type<uint64_t>{static_cast<uint64_t>(p.value)};
 }
 constexpr auto operator""_f32(long double v) noexcept {
     return pmalloc::type<float>{static_cast<float>(v)};
