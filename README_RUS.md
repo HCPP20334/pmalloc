@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚡ PahomAlloc (`pmalloc`)
+# ⚡ (`pmalloc`)
 
 **Быстрый header-only аллокатор и safe API для C++**<br>
 *Fast header-only allocator and safe API for C++*
