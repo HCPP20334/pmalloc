@@ -7,7 +7,7 @@
 
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?style=for-the-badge&logo=cplusplus&logoColor=white)
 ![Header-only](https://img.shields.io/badge/header--only-yes-2ea44f?style=for-the-badge)
-![Build](https://img.shields.io/badge/build-0.60-orange?style=for-the-badge)
+![Build](https://img.shields.io/badge/build-0.90-orange?style=for-the-badge)
 
 ![Windows](https://img.shields.io/badge/Windows-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-333333?style=flat-square&logo=linux&logoColor=white)
