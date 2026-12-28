@@ -23,7 +23,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
+#endif
 #include <memory>
 #include <new>
 #include <thread>
@@ -53,6 +55,13 @@
 
 /// @brief Пространство имен кастомного аллокатора памяти pmalloc.
 namespace pmalloc {
+inline void spin_pause() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+  asm volatile("yield");
+#endif
+}
 constexpr std::size_t kSegmentSize = 64 * 1024;
 constexpr std::size_t kAlign       = 16;
 constexpr std::size_t kSmallMax    = 8 * 1024;
@@ -235,7 +244,7 @@ inline void seg_lock() noexcept {
       return;
     while (g_seg_lock.load(std::memory_order_relaxed)) {
       if (++spins < 1024)
-        _mm_pause();
+        spin_pause();
       else
         ::sched_yield();
     }
@@ -395,7 +404,7 @@ inline void bucket_lock(LargeBucket &b) noexcept {
       return;
     while (b.lock.load(std::memory_order_relaxed)) {
       if (++spins < 1024)
-        _mm_pause();
+        spin_pause();
       else
         ::sched_yield();
     }
