@@ -1,750 +1,1082 @@
-// pmalloc - PahomEngine memory Allocator (POSIX / Linux / macOS)
+// pmalloc - PahomEngine memory Allocator
 // created: 19:52 , 06.10.26
+// v0.9: constinit TLS heap + FLS cleanup, owner = TEB, lean pm_free,
+//       avail/full segment lists, segment arena + pool, lazy carving,
+//       remote_free on its own cache line.
 
 #pragma once
-
+#include <limits>
+#include <vector>
+#pragma message("pmalloc v 0.9 (posix)")
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
-#include <sched.h>
+#include <algorithm>
+#include <cstdlib>
 
+#include <array>
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
-#include <new>
-#include <array>
 #include <immintrin.h>
 #include <memory>
+#include <new>
 #include <thread>
-#include <array>
 #include <type_traits>
-#include <concepts>
-
-#include <cstdio>
-#ifndef MAP_ANONYMOUS
-#define MAP_ANONYMOUS MAP_ANON
+#if defined(_MSC_VER)
+#include <intrin.h>
 #endif
-
 #ifdef PM_STATS
 #define PM_STAT(x) x
 #else
 #define PM_STAT(x) ((void)0)
 #endif
+#ifdef max
+#undef max
+#endif
+#ifdef min
+#undef min
+#endif
 
+#ifndef PM_NOINLINE
 #if defined(_MSC_VER) && !defined(__clang__)
 #define PM_NOINLINE __declspec(noinline)
 #else
 #define PM_NOINLINE __attribute__((noinline))
 #endif
-#include <dlfcn.h>
+#endif
+
+/// @brief Пространство имен кастомного аллокатора памяти pmalloc.
 namespace pmalloc {
+constexpr std::size_t kSegmentSize = 64 * 1024;
+constexpr std::size_t kAlign       = 16;
+constexpr std::size_t kSmallMax    = 8 * 1024;
+constexpr std::size_t kNumClasses  = kSmallMax / kAlign; // 128
+constexpr std::size_t kLargeClass  = kNumClasses;
 
-constexpr std::size_t kSegmentSize   = 64 * 1024;
-constexpr std::size_t kAlign         = 64;
-constexpr std::size_t kSmallMax      = 8 * 1024;
-constexpr std::size_t kNumClasses    = kSmallMax / kAlign;
-constexpr std::size_t kLargeClass    = kNumClasses;
-constexpr std::uint32_t kSegmentMagic = 0x504D5347u;
-constexpr std::uint32_t kLargeMagic   = 0x504D4C47u;
-constexpr std::size_t kLargeMinBucket = 16 * 1024;
-constexpr std::size_t kLargeBuckets   = 45;
-constexpr std::size_t kLargePerBucket = 8;
-constexpr std::size_t kLargeCacheMax  = 128 * 1024 * 1024;
-constexpr std::size_t kLargeHotBudget = 16 * 1024 * 1024;   // не используется (оставлено для совместимости с win)
-constexpr std::uint32_t kFlagFresh    = 1u;
-constexpr std::uint32_t kFlagHot      = 2u;
-constexpr std::size_t kLargeBucketBudget = 4 * 1024 * 1024;   // целевой объём кэша на бакет
-constexpr std::size_t kLargePerBucketMax = 512;               // потолок числа блоков на бакет
-constexpr std::size_t kSegmentCacheBytes = 16 * 1024 * 1024;  // общий лимит кэша пустых малых сегментов
+constexpr uint32_t kSegmentMagic = 0x504D5332u;
+constexpr uint32_t kLargeMagic   = 0x504D4332u;
 
+constexpr std::size_t kLargeMinBucket     = 16 * 1024;
+constexpr std::size_t kLargeBuckets       = 80;
+constexpr std::size_t kLargePerBucket     = 8;
+constexpr std::size_t kLargeCacheMax      = 64 * 1024 * 1024;
+constexpr std::size_t kLargeHotBudget     = 16 * 1024 * 1024;
+constexpr uint32_t kFlagFresh = 1u;
+constexpr uint32_t kFlagHot   = 2u;
+constexpr std::size_t kLargeBucketBudget  = 4 * 1024 * 1024;
+constexpr std::size_t kLargePerBucketMax  = 512;
+
+// --- сегменты / арена ---
+constexpr std::uint16_t kSegInFull = 1;                 ///< сегмент лежит в списке full
+constexpr std::size_t kCarveBytes = 4096;               ///< сколько нарезать из bump за раз
+constexpr std::size_t kFullScan = 16;                   ///< сколько full-сегментов смотреть за refill
+constexpr std::size_t kArenaSize = 32 * 1024 * 1024;    ///< размер одного резерва адресов
+constexpr std::size_t kArenaCommitChunk = 1024 * 1024;  ///< шаг коммита арены
+constexpr std::size_t kPoolMax = 128;                   ///< макс. пустых закоммиченных сегментов в пуле (8MB)
+constexpr std::size_t kPoolKeepOnCollect = 8;           ///< сколько оставить в пуле после pm_collect
+
+/// @brief Узел свободного блока памяти в связанном списке.
 struct FreeNode {
-    FreeNode* next;
+  FreeNode *next; ///< Указатель на следующий свободный узел.
 };
 
 struct ThreadHeap;
 
+/// @brief Сегмент памяти аллокатора. Первая cache line - данные владельца,
+/// вторая - remote_free (пишут другие потоки).
 struct Segment {
-    std::uint32_t magic;
-    std::uint32_t size_class;
-    std::uint32_t block_size;
-    std::uint32_t reserved;
-    FreeNode*     free_list;
-    std::atomic<FreeNode*>   remote_free;
-    std::atomic<ThreadHeap*> owner;
-    std::size_t   used;
-    std::size_t   total_bytes;
-    Segment*      next;
+  std::uint32_t magic;       ///< Магическое число.
+  std::uint16_t size_class;  ///< Класс размера блока.
+  std::uint16_t flags;       ///< kSegInFull.
+  std::uint32_t block_size;  ///< Размер блока (для large: индекс бакета).
+  std::uint32_t reserved;    ///< small: ceil(2^32/bs); large: флаги Fresh/Hot.
+  FreeNode *free_list;       ///< Локальный список свободных блоков.
+  std::atomic<std::uintptr_t> owner; ///< TEB потока-владельца, 0 = брошен.
+  std::uint32_t used;        ///< Количество занятых блоков.
+  std::uint32_t bump;        ///< Смещение первого ещё не нарезанного блока.
+  std::size_t total_bytes;   ///< Общий размер сегмента в байтах.
+  Segment *next;
+  Segment *prev;
+  alignas(64) std::atomic<FreeNode *> remote_free; ///< Блоки, освобождённые другими потоками.
 };
+static_assert(sizeof(Segment) == 128, "Segment layout");
 
+/// @brief Куча конкретного потока. Trivial + constinit: доступ без guard.
 struct ThreadHeap {
-    Segment* segments[kNumClasses]{};
-    Segment* active[kNumClasses]{};
+  Segment *active[kNumClasses]{}; ///< Активный сегмент (всегда в avail).
+  Segment *avail[kNumClasses]{};  ///< Сегменты, где ещё есть место.
+  Segment *full[kNumClasses]{};   ///< Сегменты без свободных блоков.
+  Segment *scan[kNumClasses]{};   ///< Курсор просмотра full.
+  bool dead = false;              ///< Куча освобождена (поток завершается).
 #ifdef PM_STATS
-    std::uint64_t n_alloc  = 0;   
-    std::uint64_t n_free   = 0;   
-    std::uint64_t n_remote = 0;   
+  std::uint64_t n_alloc = 0;
+  std::uint64_t n_free = 0;
+  std::uint64_t n_remote = 0;
 #endif
 };
 
+/// @brief Выравнивает значение вверх до кратного параметра alignment.
 constexpr std::size_t align_up(std::size_t v, std::size_t a) noexcept {
-    return (v + a - 1) & ~(a - 1);
+  return (v + a - 1) & ~(a - 1);
 }
 
 constexpr std::size_t kHeader = align_up(sizeof(Segment), kAlign);
+static_assert(kHeader % 64 == 0, "kHeader must be 64-aligned");
 
-inline std::atomic<Segment*> g_abandoned{nullptr};
+inline std::atomic<Segment *> g_abandoned{nullptr};
 
-// Выравниваем для предотвращения ложного разделения кэш-линий в многопоточной среде
-struct alignas(64) SegmentCacheNode {
-    Segment* head;
-    std::atomic<std::size_t> count;
-    std::atomic<int> lock;
-};
+/// @brief Идентификатор текущего потока = адрес TEB (одна инструкция gs:[30h]).
+inline std::uintptr_t cur_tid() noexcept {
+  static thread_local char marker;
+  return reinterpret_cast<std::uintptr_t>(&marker);
+}
 
-inline SegmentCacheNode g_seg_cache[kNumClasses];
-inline std::atomic<std::size_t> g_seg_cache_bytes{0};
+inline constinit thread_local ThreadHeap t_heap{};
+inline constinit thread_local bool t_reg = false;
 
+/// @brief Возвращает ссылку на кучу текущего потока.
+inline ThreadHeap &tls_heap() noexcept { return t_heap; }
+
+/// @brief Возвращает системный размер страницы памяти.
 inline std::size_t page_size() noexcept {
-    static const std::size_t ps = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
-    return ps;
+  static const std::size_t ps = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+  return ps;
 }
 
-inline std::atomic<std::size_t>   g_os_bytes{0};    
-inline std::atomic<std::size_t>   g_os_peak{0};    
-inline std::atomic<std::uint64_t> g_os_maps{0};      
-inline std::atomic<std::uint64_t> g_os_unmaps{0};    
-inline std::atomic<std::uint64_t> g_large_allocs{0}; 
-inline std::atomic<std::uint64_t> g_large_hits{0};   
-inline std::atomic<std::uint64_t> g_dead_alloc{0}, g_dead_free{0}, g_dead_remote{0};
+/// @brief Возвращает системную гранулярность выделения памяти.
+inline std::size_t granularity() noexcept { return page_size(); }
 
-inline void os_free(void* p, std::size_t bytes) noexcept {
-    ::munmap(p, bytes);
-    g_os_bytes.fetch_sub(bytes, std::memory_order_relaxed);
-    g_os_unmaps.fetch_add(1, std::memory_order_relaxed);
+inline std::atomic<std::size_t> g_os_bytes{0};
+inline std::atomic<std::size_t> g_os_peak{0};
+inline std::atomic<std::uint64_t> g_os_maps{0};
+inline std::atomic<std::uint64_t> g_os_unmaps{0};
+inline std::atomic<std::uint64_t> g_large_allocs{0};
+inline std::atomic<std::uint64_t> g_large_hits{0};
+inline std::atomic<std::uint64_t> g_dead_alloc{0}, g_dead_free{0},
+    g_dead_remote{0};
+
+inline void os_account_add(std::size_t bytes) noexcept {
+  std::size_t now =
+      g_os_bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+  std::size_t pk = g_os_peak.load(std::memory_order_relaxed);
+  while (now > pk &&
+         !g_os_peak.compare_exchange_weak(pk, now, std::memory_order_relaxed)) {
+  }
+}
+inline void os_account_sub(std::size_t bytes) noexcept {
+  g_os_bytes.fetch_sub(bytes, std::memory_order_relaxed);
 }
 
-inline void os_advise_free(void* p, std::size_t bytes) noexcept {
-#if defined(MADV_FREE)
-    if (::madvise(p, bytes, MADV_FREE) == 0) return;
-#endif
-    ::madvise(p, bytes, MADV_DONTNEED);
+/// @brief Освобождает память, выделенную через ОС (только large-блоки).
+inline void os_free(void *p, std::size_t bytes) noexcept {
+  ::munmap(p, bytes);
+  os_account_sub(bytes);
+  g_os_unmaps.fetch_add(1, std::memory_order_relaxed);
 }
 
-inline void* os_alloc_aligned(std::size_t bytes, std::size_t align) noexcept {
-    if (bytes > SIZE_MAX - align) return nullptr;
-    std::size_t len = bytes + align;
-    void* m = ::mmap(nullptr, len, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (m == MAP_FAILED) return nullptr;
-    char* raw  = static_cast<char*>(m);
-    char* base = reinterpret_cast<char*>(
-        align_up(reinterpret_cast<std::uintptr_t>(raw), align));
-    if (base > raw) ::munmap(raw, static_cast<std::size_t>(base - raw));
-    char* tail   = base + bytes;
-    char* rawend = raw + len;
-    if (rawend > tail) ::munmap(tail, static_cast<std::size_t>(rawend - tail));
-    
-    std::size_t now = g_os_bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
-    std::size_t pk  = g_os_peak.load(std::memory_order_relaxed);
-    while (now > pk && !g_os_peak.compare_exchange_weak(pk, now, std::memory_order_relaxed)) {
-    }
-    g_os_maps.fetch_add(1, std::memory_order_relaxed);
-
-    return base;
+/// @brief Дает подсказку ОС о том, что страница памяти больше не нужна.
+inline void os_advise_free(void *p, std::size_t bytes) noexcept {
+  ::madvise(p, bytes, MADV_FREE);
 }
 
-inline std::size_t classify(std::size_t size) noexcept {
-    if (size == 0) return 0;
-    if (size > kSmallMax) return kLargeClass;
-    return (size + kAlign - 1) / kAlign - 1;
-}
-
-inline std::size_t block_size_of(std::size_t ci) noexcept {
-    return (ci + 1) * kAlign;
-}
-
-inline void drain(Segment* s) noexcept {
-    FreeNode* r = s->remote_free.exchange(nullptr, std::memory_order_acquire);
-    if (!r) return;
-    std::size_t n = 1;
-    FreeNode* tail = r;
-    while (tail->next) {
-        tail = tail->next;
-        ++n;
-    }
-    tail->next   = s->free_list;
-    s->free_list = r;
-    s->used -= n;
-}
-
-inline Segment* segment_cache_pop(std::size_t ci) noexcept {
-    SegmentCacheNode& sc = g_seg_cache[ci];
-    while (sc.lock.exchange(1, std::memory_order_acquire)) {
-        sched_yield(); // Уступаем процессор, если блокировка занята
-    }
-    Segment* s = sc.head;
-    if (s) {
-        sc.head = s->next;
-        sc.count.fetch_sub(1, std::memory_order_relaxed);
-        g_seg_cache_bytes.fetch_sub(kSegmentSize, std::memory_order_relaxed);
-    }
-    sc.lock.store(0, std::memory_order_release);
-    return s;
-}
-
-inline void segment_cache_push(Segment* s, std::size_t ci) noexcept {
-    if (g_seg_cache_bytes.fetch_add(kSegmentSize, std::memory_order_relaxed) + kSegmentSize
-        > kSegmentCacheBytes) {
-        g_seg_cache_bytes.fetch_sub(kSegmentSize, std::memory_order_relaxed);
-        os_free(s, kSegmentSize);
-        return;
-    }
-    SegmentCacheNode& sc = g_seg_cache[ci];
-    while (sc.lock.exchange(1, std::memory_order_acquire)) {
-        sched_yield();
-    }
-    s->next = sc.head;
-    sc.head = s;
-    sc.count.fetch_add(1, std::memory_order_relaxed);
-    sc.lock.store(0, std::memory_order_release);
-}
-
-/// Возвращает ОС все сегменты из кэша пустых малых сегментов.
-inline void pm_segment_cache_release() noexcept {
-    for (std::size_t ci = 0; ci < kNumClasses; ++ci) {
-        SegmentCacheNode& sc = g_seg_cache[ci];
-        while (sc.lock.exchange(1, std::memory_order_acquire)) {
-            sched_yield();
-        }
-        Segment* list = sc.head;
-        sc.head = nullptr;
-        sc.count.store(0, std::memory_order_relaxed);
-        sc.lock.store(0, std::memory_order_release);
-        while (list) {
-            Segment* next = list->next;
-            g_seg_cache_bytes.fetch_sub(kSegmentSize, std::memory_order_relaxed);
-            os_free(list, kSegmentSize);
-            list = next;
-        }
-    }
-}
-
-inline void heap_release(ThreadHeap& h) noexcept {
-#ifdef PM_STATS
-    g_dead_alloc.fetch_add(h.n_alloc, std::memory_order_relaxed);
-    g_dead_free.fetch_add(h.n_free, std::memory_order_relaxed);
-    g_dead_remote.fetch_add(h.n_remote, std::memory_order_relaxed);
-    h.n_alloc = h.n_free = h.n_remote = 0;
-#endif
-    for (std::size_t ci = 0; ci < kNumClasses; ++ci) {
-        Segment* s = h.segments[ci];
-        while (s) {
-            Segment* next = s->next;
-            drain(s);
-            if (s->used == 0) {
-                segment_cache_push(s, ci);
-            } else {
-                s->owner.store(nullptr, std::memory_order_release);
-                Segment* head = g_abandoned.load(std::memory_order_relaxed);
-                do {
-                    s->next = head;
-                } while (!g_abandoned.compare_exchange_weak(
-                    head, s, std::memory_order_release, std::memory_order_relaxed));
-            }
-            s = next;
-        }
-        h.segments[ci] = nullptr;
-        h.active[ci]   = nullptr;
-    }
-}
-
-struct TlsHeap {
-    ThreadHeap heap{};
-    ~TlsHeap() noexcept { heap_release(heap); }
-};
-
-inline ThreadHeap& tls_heap() noexcept {
-    thread_local TlsHeap t;
-    return t.heap;
-}
-
-PM_NOINLINE inline Segment* segment_new(ThreadHeap& h, std::size_t ci) noexcept {
-    Segment* seg = segment_cache_pop(ci);
-    if (seg) {
-        // Оптимизация: сегмент уже содержит готовый free_list, так как он попадает 
-        // в кэш только при used == 0. Не нужно пересобирать список в O(N).
-        seg->owner.store(&h, std::memory_order_relaxed);
-        seg->next      = h.segments[ci];
-        h.segments[ci] = seg;
-        return seg;
-    }
-
-    std::size_t bs = block_size_of(ci);
-    if (kHeader + bs > kSegmentSize) return nullptr;
-
-    void* raw = os_alloc_aligned(kSegmentSize, kSegmentSize);
-    if (!raw) return nullptr;
-
-    seg = new (raw) Segment{};
-    seg->magic       = kSegmentMagic;
-    seg->size_class  = static_cast<std::uint32_t>(ci);
-    seg->block_size  = static_cast<std::uint32_t>(bs);
-    seg->reserved    = static_cast<std::uint32_t>(((1ull << 32) + bs - 1) / bs); // ceil(2^32/bs)
-    seg->free_list   = nullptr;
-    seg->used        = 0;
-    seg->total_bytes = kSegmentSize;
-    seg->owner.store(&h, std::memory_order_relaxed);
-
-    std::size_t count = (kSegmentSize - kHeader) / bs;
-    char* start = static_cast<char*>(raw) + kHeader;
-    for (std::size_t k = count; k-- > 0;) {
-        auto* node = reinterpret_cast<FreeNode*>(start + k * bs);
-        node->next = seg->free_list;
-        seg->free_list = node;
-    }
-
-    seg->next      = h.segments[ci];
-    h.segments[ci] = seg;
-    return seg;
-}
-
-PM_NOINLINE inline void adopt_abandoned(ThreadHeap& h) noexcept {
-    Segment* list = g_abandoned.exchange(nullptr, std::memory_order_acquire);
-    while (list) {
-        Segment* next = list->next;
-        list->owner.store(&h, std::memory_order_release);
-        drain(list);
-        std::size_t ci = list->size_class;
-        if (list->used == 0) {
-            segment_cache_push(list, ci);
-        } else {
-            list->next     = h.segments[ci];
-            h.segments[ci] = list;
-        }
-        list = next;
-    }
-}
-
-inline Segment* find_segment(ThreadHeap& h, std::size_t ci) noexcept {
-    for (Segment* s = h.segments[ci]; s; s = s->next) {
-        if (!s->free_list) drain(s);
-        if (s->free_list) return s;
-    }
+/// @brief Выделяет выровненную сырую память через Windows API.
+inline void *os_map_aligned(std::size_t bytes, std::size_t align, int prot) noexcept {
+  if (bytes > SIZE_MAX - align)
     return nullptr;
+  void *m = ::mmap(nullptr, bytes + align, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (m == MAP_FAILED)
+    return nullptr;
+  auto raw = reinterpret_cast<std::uintptr_t>(m);
+  std::uintptr_t a = (raw + align - 1) & ~(std::uintptr_t(align) - 1);
+  if (a != raw)
+    ::munmap(m, a - raw);
+  ::munmap(reinterpret_cast<void *>(a + bytes), raw + align - a);
+  return reinterpret_cast<void *>(a);
+}
+inline void *os_alloc_aligned_raw(std::size_t bytes, std::size_t align) noexcept {
+  return os_map_aligned(bytes, align, PROT_READ | PROT_WRITE);
 }
 
-PM_NOINLINE inline Segment* refill(ThreadHeap& h, std::size_t ci) noexcept {
-    Segment* s = find_segment(h, ci);
-    if (!s) {
-        adopt_abandoned(h);
-        s = find_segment(h, ci);
+/// @brief Выделяет выровненную память с обновлением глобальной статистики.
+inline void *os_alloc_aligned(std::size_t bytes, std::size_t align) noexcept {
+  void *p = os_alloc_aligned_raw(bytes, align);
+  if (!p)
+    return nullptr;
+  os_account_add(bytes);
+  g_os_maps.fetch_add(1, std::memory_order_relaxed);
+  return p;
+}
+
+// ===========================================================================
+// Арена сегментов 64KB + глобальный пул
+//   arena  - большой MEM_RESERVE, коммит кусками по 1MB
+//   pool   - пустые закоммиченные сегменты (быстрый повторный старт)
+//   cold   - пустые сегменты, у которых декоммичено всё кроме первой страницы
+// Сегменты арены никогда не отдаются через MEM_RELEASE.
+// ===========================================================================
+inline std::atomic<int> g_seg_lock{0};
+inline Segment *g_pool = nullptr;
+inline std::size_t g_pool_n = 0;
+inline Segment *g_cold = nullptr;
+inline char *g_arena_cur = nullptr;
+inline char *g_arena_end = nullptr;
+inline char *g_arena_commit = nullptr;
+
+inline void seg_lock() noexcept {
+  unsigned spins = 0;
+  for (;;) {
+    if (!g_seg_lock.exchange(1, std::memory_order_acquire))
+      return;
+    while (g_seg_lock.load(std::memory_order_relaxed)) {
+      if (++spins < 1024)
+        _mm_pause();
+      else
+        ::sched_yield();
     }
-    if (!s) s = segment_new(h, ci);
-    if (s) h.active[ci] = s;
-    return s;
+  }
+}
+inline void seg_unlock() noexcept {
+  g_seg_lock.store(0, std::memory_order_release);
 }
 
-inline Segment* segment_of(const void* p) noexcept {
-    std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(p);
-    std::uintptr_t base = addr & ~(static_cast<std::uintptr_t>(kSegmentSize) - 1);
-    auto* seg = reinterpret_cast<Segment*>(base);
-    if (seg->magic != kSegmentMagic && seg->magic != kLargeMagic) return nullptr;
-    return seg;
+/// @brief Берёт новый сегмент из арены (вызывать под seg_lock).
+inline void *arena_take() noexcept {
+  if (g_arena_cur == g_arena_end) {
+    void *base = os_map_aligned(kArenaSize, kSegmentSize, PROT_NONE);
+    if (!base)
+      return nullptr;
+    g_os_maps.fetch_add(1, std::memory_order_relaxed);
+    g_arena_cur = g_arena_commit = static_cast<char *>(base);
+    g_arena_end = g_arena_cur + kArenaSize;
+  }
+  if (g_arena_cur == g_arena_commit) {
+    if (::mprotect(g_arena_commit, kArenaCommitChunk, PROT_READ | PROT_WRITE) != 0)
+      return nullptr;
+    g_arena_commit += kArenaCommitChunk;
+    os_account_add(kArenaCommitChunk);
+    g_os_maps.fetch_add(1, std::memory_order_relaxed);
+  }
+  void *r = g_arena_cur;
+  g_arena_cur += kSegmentSize;
+  return r;
 }
 
-inline char* block_start(Segment* seg, void* p) noexcept {
-    char* first = reinterpret_cast<char*>(seg) + kHeader;
-    std::size_t off = static_cast<std::size_t>(static_cast<char*>(p) - first);
-    // off < 64K, bs <= 8K: (off * ceil(2^32/bs)) >> 32 == off / bs  (точно)
-    std::size_t idx = static_cast<std::size_t>((static_cast<std::uint64_t>(off) * seg->reserved) >> 32);
-    return first + idx * seg->block_size;
+/// @brief Возвращает готовый закоммиченный сегмент 64KB (без инициализации).
+inline void *seg_alloc() noexcept {
+  void *r = nullptr;
+  const std::size_t ps = page_size();
+  seg_lock();
+  if (g_pool) {
+    Segment *s = g_pool;
+    g_pool = s->next;
+    --g_pool_n;
+    r = s;
+  } else if (g_cold) {
+    Segment *s = g_cold;
+    g_cold = s->next;
+    if (::mprotect(reinterpret_cast<char *>(s) + ps, kSegmentSize - ps,
+                   PROT_READ | PROT_WRITE) == 0) {
+      os_account_add(kSegmentSize - ps);
+      g_os_maps.fetch_add(1, std::memory_order_relaxed);
+      r = s;
+    } else {
+      s->next = g_cold;
+      g_cold = s;
+    }
+  } else {
+    r = arena_take();
+  }
+  seg_unlock();
+  return r;
 }
 
-// Выравниваем кэш больших бакетов
+/// @brief Декоммитит тело сегмента (первая страница остаётся) и кладёт в cold.
+inline void seg_decommit_to_cold(Segment *s) noexcept {
+  const std::size_t ps = page_size();
+  ::madvise(reinterpret_cast<char *>(s) + ps, kSegmentSize - ps, MADV_DONTNEED);
+  os_account_sub(kSegmentSize - ps);
+  g_os_unmaps.fetch_add(1, std::memory_order_relaxed);
+  seg_lock();
+  s->next = g_cold;
+  g_cold = s;
+  seg_unlock();
+}
+
+/// @brief Возвращает пустой сегмент в пул (или декоммитит, если пул полон).
+inline void seg_free(Segment *s) noexcept {
+  s->magic = 0; // устаревшие free() по этому адресу будут проигнорированы
+  seg_lock();
+  if (g_pool_n < kPoolMax) {
+    s->next = g_pool;
+    g_pool = s;
+    ++g_pool_n;
+    seg_unlock();
+    return;
+  }
+  seg_unlock();
+  seg_decommit_to_cold(s);
+}
+
+/// @brief Сжимает пул до keep сегментов.
+inline void pool_trim(std::size_t keep) noexcept {
+  for (;;) {
+    Segment *s = nullptr;
+    seg_lock();
+    if (g_pool_n > keep) {
+      s = g_pool;
+      g_pool = s->next;
+      --g_pool_n;
+    }
+    seg_unlock();
+    if (!s)
+      return;
+    seg_decommit_to_cold(s);
+  }
+}
+
+/// @brief Определяет класс размера для запрошенного объема байт.
+inline std::size_t classify(std::size_t size) noexcept {
+  if (size == 0)
+    return 0;
+  if (size > kSmallMax)
+    return kLargeClass;
+  return (size + kAlign - 1) / kAlign - 1;
+}
+
+/// @brief Возвращает реальный размер блока для заданного индекса класса.
+inline std::size_t block_size_of(std::size_t ci) noexcept {
+  return (ci + 1) * kAlign;
+}
+
+/// @brief Определяет указатель на сегмент по адресу блока памяти.
+inline Segment *segment_of(const void *p) noexcept {
+  std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(p);
+  std::uintptr_t base = addr & ~(static_cast<std::uintptr_t>(kSegmentSize) - 1);
+  auto *seg = reinterpret_cast<Segment *>(base);
+  if (seg->magic != kSegmentMagic && seg->magic != kLargeMagic)
+    return nullptr;
+  return seg;
+}
+
+/// @brief Вычисляет начало конкретного блока внутри сегмента.
+inline char *block_start(Segment *seg, void *p) noexcept {
+  char *first = reinterpret_cast<char *>(seg) + kHeader;
+  std::size_t off = static_cast<std::size_t>(static_cast<char *>(p) - first);
+  std::size_t idx = static_cast<std::size_t>(
+      (static_cast<std::uint64_t>(off) * seg->reserved) >> 32);
+  return first + idx * seg->block_size;
+}
+
+// ===========================================================================
+// Large-блоки (кэш по бакетам)
+// ===========================================================================
+/// @brief Бакет для кэширования крупных блоков памяти.
 struct alignas(64) LargeBucket {
-    std::atomic<int> lock{0};
-    Segment*         head  = nullptr;
-    std::size_t      count = 0;
+  std::atomic<int> lock{0};
+  Segment *head = nullptr;
+  std::size_t count = 0;
 };
 
 inline LargeBucket g_large[kLargeBuckets];
 inline std::atomic<std::size_t> g_large_bytes{0};
 inline std::atomic<std::size_t> g_large_hot{0};
 
-inline void bucket_lock(LargeBucket& b) noexcept {
-    while (b.lock.exchange(1, std::memory_order_acquire)) {
-        sched_yield();
+/// @brief Захватывает мьютекс бакета крупных блоков.
+inline void bucket_lock(LargeBucket &b) noexcept {
+  unsigned spins = 0;
+  for (;;) {
+    if (!b.lock.exchange(1, std::memory_order_acquire))
+      return;
+    while (b.lock.load(std::memory_order_relaxed)) {
+      if (++spins < 1024)
+        _mm_pause();
+      else
+        ::sched_yield();
     }
+  }
 }
-
 inline std::size_t bucket_cap(std::size_t total) noexcept {
-    std::size_t c = kLargeBucketBudget / total;
-    return c < kLargePerBucket ? kLargePerBucket
-                               : (c > kLargePerBucketMax ? kLargePerBucketMax : c);
+  std::size_t c = kLargeBucketBudget / total;
+  return c < kLargePerBucket
+             ? kLargePerBucket
+             : (c > kLargePerBucketMax ? kLargePerBucketMax : c);
+}
+/// @brief Освобождает мьютекс бакета крупных блоков.
+inline void bucket_unlock(LargeBucket &b) noexcept {
+  b.lock.store(0, std::memory_order_release);
 }
 
-inline void bucket_unlock(LargeBucket& b) noexcept {
-    b.lock.store(0, std::memory_order_release);
+/// @brief Округляет размер крупного блока до стандартного значения бакета.
+inline std::size_t large_round(std::size_t n, std::size_t &idx) noexcept {
+  if (n <= kLargeMinBucket) {
+    idx = 0;
+    return kLargeMinBucket;
+  }
+  std::size_t m = 0;
+  for (std::size_t x = n - 1; x >>= 1;)
+    ++m;
+  if (m > 24) {
+    idx = kLargeBuckets;
+    return n;
+  }
+  std::size_t step = std::size_t(1) << (m - 2);
+  std::size_t k = (n + step - 1) / step;
+  idx = 1 + (m - 14) * 4 + (k - 5);
+  return k * step;
 }
 
-inline std::size_t large_round(std::size_t n, std::size_t& idx) noexcept {
-    if (n <= kLargeMinBucket) {
-        idx = 0;
-        return kLargeMinBucket;
-    }
-    std::size_t m = 0;
-    for (std::size_t x = n - 1; x >>= 1;) ++m;
-    if (m > 24) {
-        idx = kLargeBuckets;
-        return n;
-    }
-    std::size_t step = std::size_t(1) << (m - 2);
-    std::size_t k    = (n + step - 1) / step;
-    idx = 1 + (m - 14) * 4 + (k - 5);
-    return k * step;
+/// @brief Извлекает крупный блок из кэш-бакета.
+inline Segment *large_pop(std::size_t idx) noexcept {
+  LargeBucket &b = g_large[idx];
+  bucket_lock(b);
+  Segment *s = b.head;
+  if (s) {
+    b.head = s->next;
+    b.count--;
+    g_large_bytes.fetch_sub(s->total_bytes, std::memory_order_relaxed);
+    if (s->reserved & kFlagHot)
+      g_large_hot.fetch_sub(s->total_bytes, std::memory_order_relaxed);
+  }
+  bucket_unlock(b);
+  if (s) {
+    s->next = nullptr;
+    s->reserved = 0;
+  }
+  return s;
 }
 
-inline Segment* large_pop(std::size_t idx) noexcept {
-    LargeBucket& b = g_large[idx];
-    bucket_lock(b);
-    Segment* s = b.head;
-    if (s) {
-        b.head = s->next;
-        b.count--;
-        g_large_bytes.fetch_sub(s->total_bytes, std::memory_order_relaxed);
-        if (s->reserved & kFlagHot)
-            g_large_hot.fetch_sub(s->total_bytes, std::memory_order_relaxed);
-    }
+/// @brief Возвращает крупный блок в кэш или освобождает ОС.
+inline void large_release(Segment *seg) noexcept {
+  std::size_t idx = seg->block_size;
+  std::size_t total = seg->total_bytes;
+  if (idx >= kLargeBuckets ||
+      g_large_bytes.load(std::memory_order_relaxed) + total > kLargeCacheMax) {
+    os_free(seg, total);
+    return;
+  }
+  LargeBucket &b = g_large[idx];
+  bucket_lock(b);
+  if (b.count >= bucket_cap(total)) {
     bucket_unlock(b);
-    if (s) {
-        s->next     = nullptr;
-        s->reserved = 0;
-    }
-    return s;
+    os_free(seg, total);
+    return;
+  }
+  seg->reserved = kFlagHot;
+  seg->next = b.head;
+  b.head = seg;
+  b.count++;
+  g_large_bytes.fetch_add(total, std::memory_order_relaxed);
+  g_large_hot.fetch_add(total, std::memory_order_relaxed);
+  bucket_unlock(b);
 }
 
-inline void large_release(Segment* seg) noexcept {
-    std::size_t idx   = seg->block_size;
-    std::size_t total = seg->total_bytes;
-    if (idx >= kLargeBuckets ||
-        g_large_bytes.load(std::memory_order_relaxed) + total > kLargeCacheMax) {
-        os_free(seg, total);
-        return;
-    }
-
-    LargeBucket& b = g_large[idx];
-    bucket_lock(b);
-    if (b.count >= bucket_cap(total)) {
-        bucket_unlock(b);
-        os_free(seg, total);
-        return;
-    }
-    seg->reserved = kFlagHot;
-    seg->next     = b.head;
-    b.head        = seg;
-    b.count++;
-    g_large_bytes.fetch_add(total, std::memory_order_relaxed);
-    g_large_hot.fetch_add(total, std::memory_order_relaxed);
-    bucket_unlock(b);
-}
-
+/// @brief Очищает неиспользуемую физическую память в кэше крупных блоков.
 inline void pm_large_trim() noexcept {
-    std::size_t ps = page_size();
-    for (std::size_t i = 0; i < kLargeBuckets; ++i) {
-        LargeBucket& b = g_large[i];
-        bucket_lock(b);
-        for (Segment* s = b.head; s; s = s->next) {
-            if (s->reserved & kFlagHot) {
-                if (s->total_bytes > ps)
-                    os_advise_free(reinterpret_cast<char*>(s) + ps, s->total_bytes - ps);
-                s->reserved &= ~kFlagHot;
-                g_large_hot.fetch_sub(s->total_bytes, std::memory_order_relaxed);
-            }
-        }
-        bucket_unlock(b);
+  std::size_t ps = page_size();
+  for (std::size_t i = 0; i < kLargeBuckets; ++i) {
+    LargeBucket &b = g_large[i];
+    bucket_lock(b);
+    for (Segment *s = b.head; s; s = s->next) {
+      if (s->reserved & kFlagHot) {
+        if (s->total_bytes > ps)
+          os_advise_free(reinterpret_cast<char *>(s) + ps, s->total_bytes - ps);
+        s->reserved &= ~kFlagHot;
+        g_large_hot.fetch_sub(s->total_bytes, std::memory_order_relaxed);
+      }
     }
+    bucket_unlock(b);
+  }
 }
 
+/// @brief Полностью освобождает кэш крупных блоков.
 inline void pm_large_release() noexcept {
-    for (std::size_t i = 0; i < kLargeBuckets; ++i) {
-        LargeBucket& b = g_large[i];
-        bucket_lock(b);
-        Segment* list = b.head;
-        b.head  = nullptr;
-        b.count = 0;
-        for (Segment* s = list; s; s = s->next) {
-            g_large_bytes.fetch_sub(s->total_bytes, std::memory_order_relaxed);
-            if (s->reserved & kFlagHot)
-                g_large_hot.fetch_sub(s->total_bytes, std::memory_order_relaxed);
-        }
-        bucket_unlock(b);
-        while (list) {
-            Segment* next = list->next;
-            os_free(list, list->total_bytes);
-            list = next;
-        }
+  for (std::size_t i = 0; i < kLargeBuckets; ++i) {
+    LargeBucket &b = g_large[i];
+    bucket_lock(b);
+    Segment *list = b.head;
+    b.head = nullptr;
+    b.count = 0;
+    for (Segment *s = list; s; s = s->next) {
+      g_large_bytes.fetch_sub(s->total_bytes, std::memory_order_relaxed);
+      if (s->reserved & kFlagHot)
+        g_large_hot.fetch_sub(s->total_bytes, std::memory_order_relaxed);
     }
-}
-
-PM_NOINLINE inline void* large_alloc(std::size_t size, std::size_t alignment) noexcept {
-    std::size_t offset = align_up(kHeader, alignment);
-    if (offset >= kSegmentSize) return nullptr;
-    std::size_t ps = page_size();
-    if (size > SIZE_MAX - offset - ps) return nullptr;
-
-    std::size_t idx;
-    std::size_t total = align_up(large_round(offset + size, idx), ps);
-
-    g_large_allocs.fetch_add(1, std::memory_order_relaxed);
-    if (idx < kLargeBuckets) {
-        Segment* c = large_pop(idx);
-        if (c) {
-            g_large_hits.fetch_add(1, std::memory_order_relaxed);
-            return reinterpret_cast<char*>(c) + offset;
-        }
+    bucket_unlock(b);
+    while (list) {
+      Segment *next = list->next;
+      os_free(list, list->total_bytes);
+      list = next;
     }
-
-    void* raw = os_alloc_aligned(total, kSegmentSize);
-    if (!raw) return nullptr;
-
-    auto* seg = new (raw) Segment{};
-    seg->magic       = kLargeMagic;
-    seg->size_class  = static_cast<std::uint32_t>(kLargeClass);
-    seg->block_size  = static_cast<std::uint32_t>(idx);
-    seg->reserved    = kFlagFresh;
-    seg->total_bytes = total;
-    return static_cast<char*>(raw) + offset;
+  }
 }
 
-inline void* pm_malloc(std::size_t size) noexcept {
-    if (size == 0) size = 1;
-    if (size > kSmallMax) return large_alloc(size, kAlign);
+/// @brief Выделяет крупный блок памяти.
+inline void *large_alloc(std::size_t size, std::size_t alignment) noexcept {
+  std::size_t offset = align_up(kHeader, alignment);
+  if (offset >= kSegmentSize)
+    return nullptr;
+  std::size_t ps = page_size();
+  if (size > SIZE_MAX - offset - ps)
+    return nullptr;
 
-    std::size_t ci = classify(size);
-    ThreadHeap& h  = tls_heap();
+  std::size_t idx;
+  std::size_t total = align_up(large_round(offset + size, idx), ps);
 
-    Segment* seg = h.active[ci];
-    if (!seg || !seg->free_list) {
-        seg = refill(h, ci);
-        if (!seg) return nullptr;
+  g_large_allocs.fetch_add(1, std::memory_order_relaxed);
+  if (idx < kLargeBuckets) {
+    Segment *c = large_pop(idx);
+    if (c) {
+      g_large_hits.fetch_add(1, std::memory_order_relaxed);
+      return reinterpret_cast<char *>(c) + offset;
     }
+  }
 
-    FreeNode* node = seg->free_list;
-    seg->free_list = node->next;
-    seg->used++;
-    PM_STAT(h.n_alloc++);
-    return node;
+  void *raw = os_alloc_aligned(total, kSegmentSize);
+  if (!raw)
+    return nullptr;
+
+  auto *seg = new (raw) Segment{};
+  seg->magic = kLargeMagic;
+  seg->size_class = static_cast<std::uint16_t>(kLargeClass);
+  seg->block_size = static_cast<std::uint32_t>(idx);
+  seg->reserved = kFlagFresh;
+  seg->total_bytes = total;
+  return static_cast<char *>(raw) + offset;
 }
 
-inline std::size_t pm_usable_size(void* p) noexcept {
-    if (!p) return 0;
-    Segment* seg = segment_of(p);
-    if (!seg) return 0;
-    char* end;
-    if (seg->magic == kLargeMagic) {
-        end = reinterpret_cast<char*>(seg) + seg->total_bytes;
-    } else {
-        end = block_start(seg, p) + seg->block_size;
-    }
-    return static_cast<std::size_t>(end - static_cast<char*>(p));
+// ===========================================================================
+// Small-куча
+// ===========================================================================
+inline void list_push_front(Segment *&head, Segment *s) noexcept {
+  s->prev = nullptr;
+  s->next = head;
+  if (head)
+    head->prev = s;
+  head = s;
 }
 
-PM_NOINLINE inline void free_large_cold(Segment* seg) noexcept { large_release(seg); }
-
-PM_NOINLINE inline void free_remote_cold(Segment* seg, FreeNode* node) noexcept {
-    PM_STAT(tls_heap().n_remote++);
-    FreeNode* head = seg->remote_free.load(std::memory_order_relaxed);
-    do {
-        node->next = head;
-    } while (!seg->remote_free.compare_exchange_weak(
-        head, node, std::memory_order_release, std::memory_order_relaxed));
+inline void list_unlink(Segment *&head, Segment *s) noexcept {
+  if (s->prev)
+    s->prev->next = s->next;
+  else
+    head = s->next;
+  if (s->next)
+    s->next->prev = s->prev;
+  s->next = s->prev = nullptr;
 }
 
-inline void pm_free(void* p) noexcept {
-    if (!p) return;
-
-    Segment* seg = segment_of(p);
-    if (!seg) return;
-
-    if (seg->magic == kLargeMagic) [[unlikely]] {
-        free_large_cold(seg);
-        return;
-    }
-
-    auto* node = reinterpret_cast<FreeNode*>(block_start(seg, p));
-    ThreadHeap& h = tls_heap();
-
-    if (seg->owner.load(std::memory_order_acquire) == &h) [[likely]] {
-        node->next     = seg->free_list;
-        seg->free_list = node;
-        seg->used--;
-        PM_STAT(h.n_free++);
-    } else {
-        free_remote_cold(seg, node);
-    }
+inline void full_unlink(ThreadHeap &h, std::size_t ci, Segment *s) noexcept {
+  if (h.scan[ci] == s)
+    h.scan[ci] = s->next;
+  list_unlink(h.full[ci], s);
 }
 
-inline void* pm_calloc(std::size_t n, std::size_t size) noexcept {
-    if (size != 0 && n > SIZE_MAX / size) return nullptr;
-    std::size_t total = n * size;
-    void* p = pm_malloc(total);
-    if (!p) return nullptr;
-    Segment* seg = segment_of(p);
-    if (seg && seg->magic == kLargeMagic && (seg->reserved & kFlagFresh)) return p;
-    std::memset(p, 0, total);
-    return p;
+/// @brief Переносит освобожденные из других потоков блоки в локальный список.
+inline void drain(Segment *s) noexcept {
+  if (!s->remote_free.load(std::memory_order_relaxed))
+    return; // без lock-prefixed инструкции
+  FreeNode *r = s->remote_free.exchange(nullptr, std::memory_order_acquire);
+  if (!r)
+    return;
+  std::uint32_t n = 1;
+  FreeNode *tail = r;
+  while (tail->next) {
+    tail = tail->next;
+    ++n;
+  }
+  tail->next = s->free_list;
+  s->free_list = r;
+  s->used -= n;
 }
 
-inline void* pm_realloc(void* p, std::size_t new_size) noexcept {
-    if (!p) return pm_malloc(new_size);
-    if (new_size == 0) { pm_free(p); return nullptr; }
-
-    std::size_t old_size = pm_usable_size(p);
-    if (new_size <= old_size) {
-        if (new_size >= old_size / 2) return p;
-        Segment* seg = segment_of(p);
-        if (seg && seg->magic == kSegmentMagic && classify(new_size) == seg->size_class)
-            return p;
-    }
-
-    void* np = pm_malloc(new_size);
-    if (!np) return nullptr;
-    std::size_t copy = old_size < new_size ? old_size : new_size;
-    std::memcpy(np, p, copy);
-    pm_free(p);
-    return np;
+inline bool has_space(const Segment *s) noexcept {
+  return s->free_list != nullptr ||
+         s->bump + s->block_size <= kSegmentSize;
 }
 
-inline void* pm_malloc_aligned(std::size_t size, std::size_t alignment) noexcept {
-    if (alignment == 0 || (alignment & (alignment - 1)) != 0) return nullptr;   // только степень двойки
-    if (alignment <= kAlign) return pm_malloc(size);
-    if (size == 0) size = 1;
-    if (size > SIZE_MAX - alignment) return nullptr;
-
-    std::size_t total = size + alignment;
-    if (total <= kSmallMax) {
-        void* raw = pm_malloc(total);
-        if (!raw) return nullptr;
-        std::uintptr_t aligned = align_up(reinterpret_cast<std::uintptr_t>(raw), alignment);
-        return reinterpret_cast<void*>(aligned);
-    }
-    return large_alloc(size, alignment);
+/// @brief Лениво нарезает пачку блоков из bump-области в free_list.
+inline void carve(Segment *s) noexcept {
+  const std::uint32_t bs = s->block_size;
+  std::uint32_t cur = s->bump;
+  if (cur + bs > kSegmentSize)
+    return;
+  char *base = reinterpret_cast<char *>(s);
+  const std::uint32_t stop = cur + static_cast<std::uint32_t>(kCarveBytes);
+  auto *first = reinterpret_cast<FreeNode *>(base + cur);
+  FreeNode *last = first;
+  cur += bs;
+  while (cur < stop && cur + bs <= kSegmentSize) {
+    auto *n = reinterpret_cast<FreeNode *>(base + cur);
+    last->next = n;
+    last = n;
+    cur += bs;
+  }
+  last->next = s->free_list;
+  s->free_list = first;
+  s->bump = cur;
 }
 
-inline void pm_free_aligned(void* p) noexcept {
-    pm_free(p);
-}
-
-inline void pm_collect() noexcept {
-    ThreadHeap& h = tls_heap();
-    for (std::size_t ci = 0; ci < kNumClasses; ++ci) {
-        Segment* prev = nullptr;
-        Segment* cur  = h.segments[ci];
-        while (cur) {
-            Segment* next = cur->next;
-            drain(cur);
-            if (cur->used == 0) {
-                if (prev) prev->next = next;
-                else      h.segments[ci] = next;
-                if (h.active[ci] == cur) h.active[ci] = nullptr;
-                os_free(cur, kSegmentSize);
-            } else {
-                prev = cur;
-            }
-            cur = next;
-        }
-    }
-    pm_segment_cache_release();
-    pm_large_trim();
-}
-
-struct Stats {
-    std::size_t   os_bytes;          
-    std::size_t   os_peak_bytes;      
-    std::size_t   large_cache_bytes;   
-    std::size_t   large_cache_hot;    
-    std::uint64_t os_maps;            
-    std::uint64_t os_unmaps;          
-    std::uint64_t large_allocs;       
-    std::uint64_t large_cache_hits;   
-    std::uint64_t exited_allocs;
-    std::uint64_t exited_frees;
-    std::uint64_t exited_remote_frees;
-};
-
-inline Stats pm_stats() noexcept {
-    Stats s{};
-    s.os_bytes            = g_os_bytes.load(std::memory_order_relaxed);
-    s.os_peak_bytes       = g_os_peak.load(std::memory_order_relaxed);
-    s.large_cache_bytes   = g_large_bytes.load(std::memory_order_relaxed);
-    s.large_cache_hot     = g_large_hot.load(std::memory_order_relaxed);
-    s.os_maps             = g_os_maps.load(std::memory_order_relaxed);
-    s.os_unmaps           = g_os_unmaps.load(std::memory_order_relaxed);
-    s.large_allocs        = g_large_allocs.load(std::memory_order_relaxed);
-    s.large_cache_hits    = g_large_hits.load(std::memory_order_relaxed);
-    s.exited_allocs       = g_dead_alloc.load(std::memory_order_relaxed);
-    s.exited_frees        = g_dead_free.load(std::memory_order_relaxed);
-    s.exited_remote_frees = g_dead_remote.load(std::memory_order_relaxed);
-    return s;
-}
-
-struct ThreadStats {
-    std::size_t   segments;        
-    std::size_t   reserved_bytes;  
-    std::size_t   live_blocks;     
-    std::size_t   live_bytes;      
-    double        utilization;     
-    std::uint64_t allocs;          
-    std::uint64_t frees;           
-    std::uint64_t remote_frees;    
-};
-
-inline ThreadStats pm_thread_stats() noexcept {
-    ThreadStats t{};
-    ThreadHeap& h = tls_heap();
-    for (std::size_t ci = 0; ci < kNumClasses; ++ci) {
-        for (Segment* s = h.segments[ci]; s; s = s->next) {
-            drain(s);
-            ++t.segments;
-            t.live_blocks += s->used;
-            t.live_bytes  += s->used * s->block_size;
-        }
-    }
-    t.reserved_bytes = t.segments * kSegmentSize;
-    t.utilization    = t.reserved_bytes ? double(t.live_bytes) / double(t.reserved_bytes) : 0.0;
+/// @brief Освобождает кучу потока при его завершении.
+inline void heap_release(ThreadHeap &h) noexcept {
+  h.dead = true;
 #ifdef PM_STATS
-    t.allocs = h.n_alloc;
-    t.frees  = h.n_free;
-    t.remote_frees = h.n_remote;
+  g_dead_alloc.fetch_add(h.n_alloc, std::memory_order_relaxed);
+  g_dead_free.fetch_add(h.n_free, std::memory_order_relaxed);
+  g_dead_remote.fetch_add(h.n_remote, std::memory_order_relaxed);
+  h.n_alloc = h.n_free = h.n_remote = 0;
 #endif
-    return t;
+  for (std::size_t ci = 0; ci < kNumClasses; ++ci) {
+    for (int pass = 0; pass < 2; ++pass) {
+      Segment *s = pass == 0 ? h.avail[ci] : h.full[ci];
+      while (s) {
+        Segment *next = s->next;
+        drain(s);
+        if (s->used == 0) {
+          seg_free(s);
+        } else {
+          s->flags = 0;
+          s->prev = nullptr;
+          s->owner.store(0, std::memory_order_release);
+          Segment *head = g_abandoned.load(std::memory_order_relaxed);
+          do {
+            s->next = head;
+          } while (!g_abandoned.compare_exchange_weak(
+              head, s, std::memory_order_release, std::memory_order_relaxed));
+        }
+        s = next;
+      }
+    }
+    h.avail[ci] = nullptr;
+    h.full[ci] = nullptr;
+    h.active[ci] = nullptr;
+    h.scan[ci] = nullptr;
+  }
 }
 
-template <typename T>
-struct pmallocator_cpp {
-    using value_type = T;
+inline void tls_cleanup(void *p) noexcept {
+  if (p)
+    heap_release(*static_cast<ThreadHeap *>(p));
+}
 
-    pmallocator_cpp() noexcept = default;
-    template <typename U>
-    pmallocator_cpp(const pmallocator_cpp<U>&) noexcept {}
+inline void ensure_registered(ThreadHeap &h) noexcept {
+  if (t_reg)
+    return;
+  t_reg = true;
+  static pthread_key_t key;
+  static const bool ok = ::pthread_key_create(&key, &tls_cleanup) == 0;
+  if (ok)
+    ::pthread_setspecific(key, &h);
+}
 
-    T* allocate(std::size_t n) {
-        if (n > SIZE_MAX / sizeof(T)) throw std::bad_alloc();
-        void* p = alignof(T) > kAlign
-            ? pm_malloc_aligned(n * sizeof(T), alignof(T))
-            : pm_malloc(n * sizeof(T));
-        if (!p) throw std::bad_alloc();
-        return static_cast<T*>(p);
+/// @brief Создает новый сегмент для кучи потока (кладёт в avail).
+inline Segment *segment_new(ThreadHeap &h, std::size_t ci) noexcept {
+  std::size_t bs = block_size_of(ci);
+  if (kHeader + bs > kSegmentSize)
+    return nullptr;
+
+  void *raw = seg_alloc();
+  if (!raw)
+    return nullptr;
+
+  auto *seg = new (raw) Segment{};
+  seg->magic = kSegmentMagic;
+  seg->size_class = static_cast<std::uint16_t>(ci);
+  seg->flags = 0;
+  seg->block_size = static_cast<std::uint32_t>(bs);
+  seg->reserved = static_cast<std::uint32_t>(((1ull << 32) + bs - 1) / bs);
+  seg->free_list = nullptr;
+  seg->used = 0;
+  seg->bump = static_cast<std::uint32_t>(kHeader);
+  seg->total_bytes = kSegmentSize;
+  seg->owner.store(cur_tid(), std::memory_order_relaxed);
+
+  list_push_front(h.avail[ci], seg);
+  return seg;
+}
+
+/// @brief Принимает заброшенные сегменты от завершившихся потоков.
+inline void adopt_abandoned(ThreadHeap &h) noexcept {
+  if (!g_abandoned.load(std::memory_order_relaxed))
+    return;
+  Segment *list = g_abandoned.exchange(nullptr, std::memory_order_acquire);
+  const std::uintptr_t me = cur_tid();
+  while (list) {
+    Segment *next = list->next;
+    list->owner.store(me, std::memory_order_release);
+    drain(list);
+    if (list->used == 0) {
+      seg_free(list);
+    } else {
+      std::size_t ci = list->size_class;
+      if (has_space(list)) {
+        list->flags = 0;
+        list_push_front(h.avail[ci], list);
+      } else {
+        list->flags = kSegInFull;
+        list_push_front(h.full[ci], list);
+      }
     }
+    list = next;
+  }
+}
 
-    void deallocate(T* p, std::size_t) noexcept {
-        pm_free(p);
+/// @brief Подбирает следующий сегмент: avail -> ограниченный просмотр full ->
+/// adopt -> новый.
+inline Segment *pick_segment(ThreadHeap &h, std::size_t ci) noexcept {
+  if (h.avail[ci])
+    return h.avail[ci];
+
+  Segment *c = h.scan[ci] ? h.scan[ci] : h.full[ci];
+  for (std::size_t i = 0; c && i < kFullScan; ++i) {
+    Segment *nx = c->next;
+    if (c->remote_free.load(std::memory_order_relaxed)) {
+      drain(c);
+      if (c->free_list) {
+        full_unlink(h, ci, c);
+        c->flags &= static_cast<std::uint16_t>(~kSegInFull);
+        list_push_front(h.avail[ci], c);
+        h.scan[ci] = nx;
+        return c;
+      }
     }
+    c = nx;
+  }
+  h.scan[ci] = c; // nullptr -> следующий раз с головы
 
-    template <typename U>
-    bool operator==(const pmallocator_cpp<U>&) const noexcept { return true; }
-    template <typename U>
-    bool operator!=(const pmallocator_cpp<U>&) const noexcept { return false; }
+  adopt_abandoned(h);
+  if (h.avail[ci])
+    return h.avail[ci];
+  return segment_new(h, ci);
+}
+
+/// @brief Медленный путь malloc для small-блоков.
+PM_NOINLINE inline void *malloc_refill(ThreadHeap &h, std::size_t ci) noexcept {
+  if (h.dead) [[unlikely]]
+    return large_alloc(block_size_of(ci), kAlign);
+  ensure_registered(h);
+
+  Segment *s = h.active[ci];
+  for (;;) {
+    if (s) {
+      if (!s->free_list)
+        drain(s);
+      if (!s->free_list)
+        carve(s);
+      if (FreeNode *n = s->free_list) {
+        s->free_list = n->next;
+        s->used++;
+        PM_STAT(h.n_alloc++);
+        h.active[ci] = s;
+        return n;
+      }
+      // сегмент исчерпан -> в full
+      if (h.active[ci] == s)
+        h.active[ci] = nullptr;
+      list_unlink(h.avail[ci], s);
+      s->flags |= kSegInFull;
+      list_push_front(h.full[ci], s);
+    }
+    s = pick_segment(h, ci);
+    if (!s)
+      return nullptr;
+  }
+}
+
+/// @brief Выделяет блок памяти заданного размера.
+inline void *pm_malloc(std::size_t size) noexcept;
+
+PM_NOINLINE inline void *malloc_slow(std::size_t size) noexcept {
+  if (size == 0)
+    return pm_malloc(1);
+  return large_alloc(size, kAlign);
+}
+
+inline void *pm_malloc(std::size_t size) noexcept {
+  if (size - 1 >= kSmallMax) [[unlikely]] // 0 и > 2KB
+    return malloc_slow(size);
+
+  const std::size_t ci = (size - 1) / kAlign;
+  ThreadHeap &h = t_heap;
+
+  if (Segment *seg = h.active[ci]) [[likely]] {
+    if (FreeNode *node = seg->free_list) [[likely]] {
+      seg->free_list = node->next;
+      seg->used++;
+      PM_STAT(h.n_alloc++);
+      return node;
+    }
+  }
+  return malloc_refill(h, ci);
+}
+
+/// @brief Возвращает полезный размер выделенного блока памяти.
+inline std::size_t pm_usable_size(void *p) noexcept {
+  if (!p)
+    return 0;
+  Segment *seg = segment_of(p);
+  if (!seg)
+    return 0;
+  char *end;
+  if (seg->magic == kLargeMagic) {
+    end = reinterpret_cast<char *>(seg) + seg->total_bytes;
+  } else {
+    end = block_start(seg, p) + seg->block_size;
+  }
+  return static_cast<std::size_t>(end - static_cast<char *>(p));
+}
+
+PM_NOINLINE inline void free_slow(void *p, Segment *seg) noexcept {
+  (void)p;
+  if (seg->magic == kLargeMagic)
+    large_release(seg);
+  // иначе: чужой/устаревший указатель - игнорируем
+}
+
+PM_NOINLINE inline void free_remote_cold(Segment *seg, FreeNode *node) noexcept {
+  PM_STAT(t_heap.n_remote++);
+  FreeNode *head = seg->remote_free.load(std::memory_order_relaxed);
+  do {
+    node->next = head;
+  } while (!seg->remote_free.compare_exchange_weak(
+      head, node, std::memory_order_release, std::memory_order_relaxed));
+}
+
+/// @brief В сегмент из full вернулся блок - переносим его в avail.
+PM_NOINLINE inline void free_relink(Segment *seg) noexcept {
+  ThreadHeap &h = t_heap;
+  std::size_t ci = seg->size_class;
+  full_unlink(h, ci, seg);
+  seg->flags &= static_cast<std::uint16_t>(~kSegInFull);
+  list_push_front(h.avail[ci], seg);
+}
+
+/// @brief Освобождает выделенный блок памяти.
+/// Все указатели small-блоков обязаны быть началом блока
+/// (pm_malloc_aligned для small гарантирует это).
+inline void pm_free(void *p) noexcept {
+  if (!p) [[unlikely]]
+    return;
+
+  auto *seg = reinterpret_cast<Segment *>(
+      reinterpret_cast<std::uintptr_t>(p) &
+      ~(static_cast<std::uintptr_t>(kSegmentSize) - 1));
+  if (seg->magic != kSegmentMagic) [[unlikely]] {
+    free_slow(p, seg);
+    return;
+  }
+
+  auto *node = static_cast<FreeNode *>(p);
+  if (seg->owner.load(std::memory_order_relaxed) == cur_tid()) [[likely]] {
+    FreeNode *fl = seg->free_list;
+    if (!fl && (seg->flags & kSegInFull)) [[unlikely]]
+      free_relink(seg);
+    node->next = fl;
+    seg->free_list = node;
+    seg->used--;
+    PM_STAT(t_heap.n_free++);
+  } else {
+    free_remote_cold(seg, node);
+  }
+}
+
+/// @brief Выделяет память под массив с обнулением.
+inline void *pm_calloc(std::size_t n, std::size_t size) noexcept {
+  if (size != 0 && n > SIZE_MAX / size)
+    return nullptr;
+  std::size_t total = n * size;
+  void *p = pm_malloc(total);
+  if (!p)
+    return nullptr;
+  Segment *seg = segment_of(p);
+  if (seg && seg->magic == kLargeMagic && (seg->reserved & kFlagFresh))
+    return p;
+  std::memset(p, 0, total);
+  return p;
+}
+
+/// @brief Изменяет размер ранее выделенного блока памяти.
+inline void *pm_realloc(void *p, std::size_t new_size) noexcept {
+  if (!p)
+    return pm_malloc(new_size);
+  if (new_size == 0) {
+    pm_free(p);
+    return nullptr;
+  }
+
+  std::size_t old_size = pm_usable_size(p);
+  if (new_size <= old_size) {
+    if (new_size >= old_size / 2)
+      return p;
+    Segment *seg = segment_of(p);
+    if (seg && seg->magic == kSegmentMagic &&
+        classify(new_size) == seg->size_class)
+      return p;
+  }
+
+  void *np = pm_malloc(new_size);
+  if (!np)
+    return nullptr;
+  std::size_t copy = old_size < new_size ? old_size : new_size;
+  std::memcpy(np, p, copy);
+  pm_free(p);
+  return np;
+}
+
+/// @brief Выделяет выровненную память.
+/// alignment <= 64: размер округляется до кратного alignment, блоки лежат на
+/// kHeader + k*bs (kHeader кратен 64), значит выровнены без смещения указателя.
+inline void *pm_malloc_aligned(std::size_t size,
+                               std::size_t alignment) noexcept {
+  if (alignment <= kAlign)
+    return pm_malloc(size);
+  if ((alignment & (alignment - 1)) != 0)
+    return nullptr;
+  if (size == 0)
+    size = 1;
+  if (alignment <= 64) {
+    if (size > SIZE_MAX - alignment)
+      return nullptr;
+    return pm_malloc(align_up(size, alignment));
+  }
+  return large_alloc(size, alignment);
+}
+
+/// @brief Освобождает выровненную память.
+inline void pm_free_aligned(void *p) noexcept { pm_free(p); }
+
+/// @brief Запускает сборку мусора и освобождение пустых сегментов.
+inline void pm_collect() noexcept {
+  ThreadHeap &h = t_heap;
+  for (std::size_t ci = 0; ci < kNumClasses; ++ci) {
+    for (int pass = 0; pass < 2; ++pass) {
+      Segment *s = pass == 0 ? h.avail[ci] : h.full[ci];
+      while (s) {
+        Segment *nx = s->next;
+        drain(s);
+        if (s->used == 0) {
+          if (pass == 0)
+            list_unlink(h.avail[ci], s);
+          else
+            full_unlink(h, ci, s);
+          if (h.active[ci] == s)
+            h.active[ci] = nullptr;
+          seg_free(s);
+        } else if (pass == 1 && s->free_list) {
+          full_unlink(h, ci, s);
+          s->flags &= static_cast<std::uint16_t>(~kSegInFull);
+          list_push_front(h.avail[ci], s);
+        }
+        s = nx;
+      }
+    }
+    h.scan[ci] = nullptr;
+  }
+  pool_trim(kPoolKeepOnCollect);
+  pm_large_trim();
+}
+
+/// @brief Глобальная статистика аллокатора.
+struct Stats {
+  std::size_t os_bytes;
+  std::size_t os_peak_bytes;
+  std::size_t large_cache_bytes;
+  std::size_t large_cache_hot;
+  std::uint64_t os_maps;
+  std::uint64_t os_unmaps;
+  std::uint64_t large_allocs;
+  std::uint64_t large_cache_hits;
+  std::uint64_t exited_allocs;
+  std::uint64_t exited_frees;
+  std::uint64_t exited_remote_frees;
+};
+
+/// @brief Возвращает текущую глобальную статистику аллокатора.
+inline Stats pm_stats() noexcept {
+  Stats s{};
+  s.os_bytes = g_os_bytes.load(std::memory_order_relaxed);
+  s.os_peak_bytes = g_os_peak.load(std::memory_order_relaxed);
+  s.large_cache_bytes = g_large_bytes.load(std::memory_order_relaxed);
+  s.large_cache_hot = g_large_hot.load(std::memory_order_relaxed);
+  s.os_maps = g_os_maps.load(std::memory_order_relaxed);
+  s.os_unmaps = g_os_unmaps.load(std::memory_order_relaxed);
+  s.large_allocs = g_large_allocs.load(std::memory_order_relaxed);
+  s.large_cache_hits = g_large_hits.load(std::memory_order_relaxed);
+  s.exited_allocs = g_dead_alloc.load(std::memory_order_relaxed);
+  s.exited_frees = g_dead_free.load(std::memory_order_relaxed);
+  s.exited_remote_frees = g_dead_remote.load(std::memory_order_relaxed);
+  return s;
+}
+
+/// @brief Статистика потока.
+struct ThreadStats {
+  std::size_t segments;
+  std::size_t reserved_bytes;
+  std::size_t live_blocks;
+  std::size_t live_bytes;
+  double utilization;
+  std::uint64_t allocs;
+  std::uint64_t frees;
+  std::uint64_t remote_frees;
+};
+
+/// @brief Возвращает статистику текущего потока.
+inline ThreadStats pm_thread_stats() noexcept {
+  ThreadStats t{};
+  ThreadHeap &h = t_heap;
+  for (std::size_t ci = 0; ci < kNumClasses; ++ci) {
+    for (int pass = 0; pass < 2; ++pass) {
+      for (Segment *s = pass == 0 ? h.avail[ci] : h.full[ci]; s; s = s->next) {
+        drain(s);
+        ++t.segments;
+        t.live_blocks += s->used;
+        t.live_bytes += static_cast<std::size_t>(s->used) * s->block_size;
+      }
+    }
+  }
+  t.reserved_bytes = t.segments * kSegmentSize;
+  t.utilization =
+      t.reserved_bytes ? double(t.live_bytes) / double(t.reserved_bytes) : 0.0;
+#ifdef PM_STATS
+  t.allocs = h.n_alloc;
+  t.frees = h.n_free;
+  t.remote_frees = h.n_remote;
+#endif
+  return t;
+}
+
+/// @brief Обёртка аллокатора для стандартных контейнеров C++.
+template <typename T> struct pmallocator_cpp {
+  using value_type = T;
+
+  pmallocator_cpp() noexcept = default;
+  template <typename U> pmallocator_cpp(const pmallocator_cpp<U> &) noexcept {}
+
+  T *allocate(std::size_t n) {
+    if (n > SIZE_MAX / sizeof(T))
+      throw std::bad_alloc();
+    void *p = alignof(T) > kAlign ? pm_malloc_aligned(n * sizeof(T), alignof(T))
+                                  : pm_malloc(n * sizeof(T));
+    if (!p)
+      throw std::bad_alloc();
+    return static_cast<T *>(p);
+  }
+
+  void deallocate(T *p, std::size_t) noexcept { pm_free(p); }
+
+  template <typename U>
+  bool operator==(const pmallocator_cpp<U> &) const noexcept {
+    return true;
+  }
+  template <typename U>
+  bool operator!=(const pmallocator_cpp<U> &) const noexcept {
+    return false;
+  }
 };
 template <typename T, typename... Args>
 [[nodiscard("Warn! ptr no returning!!")]] T *pm_new(Args &&...args) {
@@ -766,39 +1098,6 @@ void pm_delete(T *&ptr, uint8_t is_nullptr_set = 0, uint8_t is_collect = 0) {
   if (is_nullptr_set)
     ptr = nullptr; // set nullptr
 }
-/*
- pptr - pmalloc pointer
- safe ptr detect - (UAF,DF,DP)
- Memory Leak comming soon...
-
- Drop-in replacement for the `namespace pptr { ... }` block inside
- namespace pmalloc.
-
- Needed ABOVE this block (top of pmalloc_win.hpp / pmalloc_posix.hpp):
-   <atomic> <array> <cstdint> <cstdio> <cstdlib> <memory> <new> <thread>
-   <type_traits> <immintrin.h>
-   POSIX:   <dlfcn.h>        (glibc < 2.34: link with -ldl)
-   Windows: <windows.h> <intrin.h>
- Needed from the allocator: malloc_mem(size_t), free_mem(void*), collect_mem()
-
- Build with -g so the printed rva can be resolved:
-   addr2line -fCe ./app 0x<rva>
-   llvm-symbolizer --relative-address --obj=./app 0x<rva>
-*/
-
-#ifndef PPTR_RETADDR
-#if defined(_MSC_VER) && !defined(__clang__)
-#define PPTR_RETADDR() _ReturnAddress()
-#else
-#define PPTR_RETADDR() __builtin_return_address(0)
-#endif
-#endif
-
-#if defined(_MSC_VER) && !defined(__clang__)
-#define PPTR_COLD __declspec(noinline)
-#else
-#define PPTR_COLD __attribute__((noinline, cold))
-#endif
 /*
  pptr - pmalloc pointer
  safe ptr detect - (UAF,DF,DP)
@@ -1439,8 +1738,7 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
             ptr = heap_alloc(other.m_len);
             m_capacity = other.m_len;
         }
-        if constexpr (kTrivial) {
-            // быстрый путь: тривиально копируемый T -> один memcpy (векторизуется, без записи m_len на каждом шаге)
+         if constexpr (kTrivial) {
             if (other.m_len)
                 std::memcpy(ptr, other.ptr, other.m_len * sizeof(T));
             m_len = other.m_len;
@@ -1448,7 +1746,7 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
         else {
             for (std::size_t i = 0; i < other.m_len; ++i) {
                 std::construct_at(ptr + i, other.ptr[i]);
-                m_len = i + 1; // при исключении в конструкторе T остаётся валидное m_len
+                m_len = i + 1;
             }
         }
         m_gen++;
