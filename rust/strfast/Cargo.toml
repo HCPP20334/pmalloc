@@ -1,0 +1,15 @@
+[package]
+name = "strfast"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust port of pmalloc's strfast.hpp: SSO byte string, color markup and substring search"
+license = "MIT"
+
+[features]
+default = []
+# Sets SSO capacity to 32 bytes instead of 128 (C++ SSO_LOW).
+sso-low = []
+
+[lib]
+name = "strfast"
+path = "src/lib.rs"
