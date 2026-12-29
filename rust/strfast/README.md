@@ -55,13 +55,23 @@ cargo test --features sso-low
 
 `benches/bench_str.rs` ports the `MEMORY & STRINGS` section of `bench_str.cpp`
 (`std::string` vs `str::string`): same 10 workloads, iteration counts and
-`measure_ns`/`print_header`/`print_row` format (warm-up + median of 7 rounds).
+warm-up + median of 7 rounds. `benches/bench_str.cpp` is the C++ half built
+against repo `src/strfast.hpp` (pmalloc + AVX2). `cargo bench` compiles and runs
+it automatically and prints a combined table with `std::string`, `str::string`,
+`Vec<u8>`, `strfast::String`, `Rust/C++` (`strfast` ns / `str::string` ns) and
+GB/s for the `append_64KB` rows. The `sso-low` feature also defines `SSO_LOW`
+for the C++ half.
 
 ```sh
 cargo bench
 cargo bench --features sso-low
 ```
 
-The std baseline is `Vec<u8>`: Rust's `std::string::String` is UTF-8-only and has no
-byte-level `assign`/`append` matching `std::string`. Heap rows compare the Rust global
-allocator against C++ `pmalloc`; SSO rows compare against a non-SSO `Vec<u8>`.
+- Compiler probe on Windows: `clang-cl`, `cl`, `clang++`, `g++`; elsewhere
+  `clang++`, `g++`, `c++`. Override with `STRFAST_CPP_CXX=<compiler>`, skip the
+  C++ half with `STRFAST_BENCH_NO_CPP=1`. Build output goes to `target/bench-cpp/`.
+  If no compiler works, only the Rust table is printed. `benches/bench_str.cpp`
+  also runs standalone (`bench_str_cpp.exe` / `--csv`; see its header).
+- The std baseline is `Vec<u8>`: Rust's `std::string::String` is UTF-8-only and has no
+  byte-level `assign`/`append` matching `std::string`. Heap rows compare the Rust global
+  allocator against C++ `pmalloc`; SSO rows compare against a non-SSO `Vec<u8>`.
