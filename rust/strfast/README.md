@@ -73,5 +73,6 @@ cargo bench --features sso-low
   If no compiler works, only the Rust table is printed. `benches/bench_str.cpp`
   also runs standalone (`bench_str_cpp.exe` / `--csv`; see its header).
 - The std baseline is `Vec<u8>`: Rust's `std::string::String` is UTF-8-only and has no
-  byte-level `assign`/`append` matching `std::string`. Heap rows compare the Rust global
-  allocator against C++ `pmalloc`; SSO rows compare against a non-SSO `Vec<u8>`.
+  byte-level `assign`/`append` matching `std::string`. `str::string` uses C++ `pmalloc`,
+  `std::string` uses the C++ runtime allocator, and `Vec<u8>` uses the Rust global
+  (system) allocator; SSO rows compare against a non-SSO `Vec<u8>`.

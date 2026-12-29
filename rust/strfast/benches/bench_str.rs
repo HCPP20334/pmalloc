@@ -596,7 +596,9 @@ fn print_combined(compiler: &str, cpp_rows: &[CppRow], rust_rows: &[Row]) {
     println!(
         "\nRust/C++ = strfast::String ns / str::string ns (>1 means C++ str::string is faster)"
     );
-    println!("std::string uses C++ pmalloc; Vec<u8> uses the Rust std (system) allocator.");
+    println!(
+        "std::string uses the C++ runtime allocator; str::string uses pmalloc; Vec<u8> uses the Rust global allocator."
+    );
 }
 
 fn main() {
