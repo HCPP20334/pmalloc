@@ -13,3 +13,9 @@ sso-low = []
 [lib]
 name = "strfast"
 path = "src/lib.rs"
+
+# `bench_str.cpp` (MEMORY & STRINGS section): std::string vs str::string.
+# `cargo bench` / `cargo bench --features sso-low`.
+[[bench]]
+name = "bench_str"
+harness = false

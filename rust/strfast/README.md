@@ -50,3 +50,18 @@ assert_eq!(s.mark(p), "hello [world]");
 cargo test
 cargo test --features sso-low
 ```
+
+## Benchmarks
+
+`benches/bench_str.rs` ports the `MEMORY & STRINGS` section of `bench_str.cpp`
+(`std::string` vs `str::string`): same 10 workloads, iteration counts and
+`measure_ns`/`print_header`/`print_row` format (warm-up + median of 7 rounds).
+
+```sh
+cargo bench
+cargo bench --features sso-low
+```
+
+The std baseline is `Vec<u8>`: Rust's `std::string::String` is UTF-8-only and has no
+byte-level `assign`/`append` matching `std::string`. Heap rows compare the Rust global
+allocator against C++ `pmalloc`; SSO rows compare against a non-SSO `Vec<u8>`.
