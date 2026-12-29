@@ -1,0 +1,8 @@
+# build artifacts (not shipped)
+.build/
+__pycache__/
+*.pyc
+pm-local/shim_test
+out/bench/benchres*
+out/bench/*-out.txt
+out/bench/benchmark-random-16-8-16000-crt.txt

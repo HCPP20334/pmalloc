@@ -233,6 +233,20 @@ Time in ms, lower is better. Measured with `kSmallMax = 2 KB`.
 | cross-thread free 2M | 86.4 | 55.7 | **55.2** |
 | large 1MB x20k | 32.4 | 35.7 | **32.2** |
 
+### mimalloc-bench (Linux / WSL2, 19 tests × 6 allocators)
+
+Details, raw data and scripts are in [`bench/mimalloc-bench/`](bench/mimalloc-bench/README.md); full report in [`bench/mimalloc-bench/pm-local/REPORT.md`](bench/mimalloc-bench/pm-local/REPORT.md).
+
+| Comparison (geomean, medians of 3 repeats) | Time, pm/other (<1 = pm faster) | RSS, pm/other (<1 = pm leaner) |
+|---|---|---|
+| pmalloc / jemalloc 5.4.0 | 1.125 | 1.079 |
+| pmalloc / snmalloc 0.7.6 | 1.334 | 1.179 |
+| pmalloc / mimalloc 2.5.2 | 1.355 | **0.550** |
+| pmalloc / glibc 2.41 | **0.960** | 1.549 |
+| pmalloc / Google tcmalloc `9bab4db5` | 0.615* | 1.061 |
+
+<sub>* tcmalloc is anomalously slow on `xmalloc-testN`, `cache-thrashN`, `cache-scratchN`, `glibc-*`, `larsonN`; see the caveat in the report. Measurements are from WSL2 (Debian 13.5, Linux), not Windows. `pm` is plugged in via the LD_PRELOAD shim in `bench/mimalloc-bench/pm-local/`.</sub>
+
 ---
 
 ## Core C++ API

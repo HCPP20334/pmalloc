@@ -1,0 +1,12 @@
+--- a/tcmalloc/BUILD
++++ b/tcmalloc/BUILD
+@@ -2055,3 +2055,9 @@
+     cmd = "$(location :dump_cpu_slab_allocation) > \"$@\"",
+     tools = [":dump_cpu_slab_allocation"],
+ )
++
++cc_binary(
++    name = "libtcmalloc.so",
++    linkshared = 1,
++    deps = [":tcmalloc"],
++)

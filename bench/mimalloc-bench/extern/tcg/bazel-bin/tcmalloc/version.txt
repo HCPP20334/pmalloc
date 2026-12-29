@@ -1,0 +1,1 @@
+tcg: Google tcmalloc 9bab4db513e5e2a0301a0fa038f522ae9cbfb955 (bundled source), Bazel 9.3.1 -c opt, linkshared=1, https://github.com/google/tcmalloc

@@ -1,0 +1,1 @@
+mi: local copy, MI_MALLOC_VERSION=#define MI_MALLOC_VERSION 20502  // major + 2 digits minor + 2 digits patch

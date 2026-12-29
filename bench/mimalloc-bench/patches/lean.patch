@@ -1,0 +1,57 @@
+diff --git a/src/library/parray.h b/src/library/parray.h
+index e84ac3bf7..8f2cffeb3 100644
+--- a/src/library/parray.h
++++ b/src/library/parray.h
+@@ -586,14 +586,6 @@ public:
+         return *this;
+     }
+ 
+-    parray & operator=(parray && s) {
+-        if (m_cell)
+-            dec_ref(m_cell);
+-        m_cell = s.m_ptr;
+-        s.m_ptr = nullptr;
+-        return *this;
+-    }
+-
+     size_t size() const {
+         return size(m_cell);
+     }
+diff --git a/src/util/hash.cpp b/src/util/hash.cpp
+index b4529df92..f58d3c618 100644
+--- a/src/util/hash.cpp
++++ b/src/util/hash.cpp
+@@ -5,6 +5,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
+ Author: Leonardo de Moura
+ */
+ #include "util/hash.h"
++#include <cstdint>
+ #include <string>
+ 
+ namespace lean {
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index b4529df92..f58d3c618 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -141,4 +141,4 @@
+ # Windows does not support ulimit -s unlimited. So, we reserve a lot of stack space: 100Mb
+-if((${CYGWIN} EQUAL "1") OR (${CMAKE_SYSTEM_NAME} MATCHES "Windows"))
++if(${CMAKE_SYSTEM_NAME} MATCHES "Windows")
+   message(STATUS "Windows detected")
+   set(LEAN_WIN_STACK_SIZE "104857600")
+@@ -301,6 +301,6 @@
+ # DL
+ if (EMSCRIPTEN)
+     # no dlopen
+-elseif((${CYGWIN} EQUAL "1") OR (${CMAKE_SYSTEM_NAME} MATCHES "Windows"))
++elseif(${CMAKE_SYSTEM_NAME} MATCHES "Windows")
+   # TODO(Jared): config dlopen windows support
+ else()
+@@ -353,5 +353,5 @@
+ endif()
+ set(CMAKE_EXE_LINKER_FLAGS_TESTCOV "${CMAKE_EXE_LINKER_FLAGS} -fprofile-arcs -ftest-coverage")
+-if ((${CYGWIN} EQUAL "1") OR (${CMAKE_SYSTEM_NAME} MATCHES "Windows"))
++if (${CMAKE_SYSTEM_NAME} MATCHES "Windows")
+     set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--export-all")
+ endif()

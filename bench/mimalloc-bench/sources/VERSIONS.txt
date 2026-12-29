@@ -1,0 +1,31 @@
+Bundled third-party allocator sources (upstream licenses are in each directory).
+Clones were made with --depth 1 and .git directories were removed.
+
+je/
+  jemalloc 5.4.0
+  https://github.com/jemalloc/jemalloc  tag 5.4.0
+  commit 7a34f18502e7b222724097cdcd499b437d189acc
+
+snmalloc/
+  snmalloc 0.7.6
+  https://github.com/microsoft/snmalloc  tag 0.7.6
+  commit f126f1c94d624976d57568d2c6c8a80bc66549bc
+
+mimalloc/
+  mimalloc 2.5.2 (MI_MALLOC_VERSION 20502)
+  https://github.com/microsoft/mimalloc
+  copied from the local source tree; .git was not present
+
+tcmalloc/
+  Google tcmalloc
+  https://github.com/google/tcmalloc
+  commit 9bab4db513e5e2a0301a0fa038f522ae9cbfb955
+  copied from the local source tree; .git removed
+  build-tc.sh adds a `cc_binary(name="libtcmalloc.so", linkshared=1, deps=[":tcmalloc"])`
+  target to tcmalloc/BUILD in the build copy (same idea as mimalloc-bench patches/tcg.patch).
+
+Prebuilt libraries in ../extern/ were built on Debian 13 (trixie), x86_64, glibc 2.41:
+  je  -- gcc 14.2, -O3 (autogen.sh --enable-doc=no --enable-static=no --disable-stats)
+  sn  -- clang 19.1.7, CMake Release + Ninja, -DSNMALLOC_CLEANUP=CXX11_DESTRUCTORS
+  mi  -- CMake Release, -DMI_INSTALL_TOPLEVEL=OFF
+  tcg -- Bazel 9.3.1, -c opt --jobs=8 //tcmalloc:libtcmalloc.so

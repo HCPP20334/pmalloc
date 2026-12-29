@@ -48,6 +48,20 @@
 
 <sub>Windows, hyperfine, 3 warmup, 30 runs (graalvm: 50). Проценты: насколько дольше, чем pmalloc.</sub>
 
+### mimalloc-bench (Linux / WSL2, 19 тестов × 6 аллокаторов)
+
+Подробности, сырые данные и скрипты — в [`bench/mimalloc-bench/`](bench/mimalloc-bench/README.md), отчёт — [`bench/mimalloc-bench/pm-local/REPORT.md`](bench/mimalloc-bench/pm-local/REPORT.md).
+
+| Сравнение (геом. среднее, медианы 3 повторов) | Время, pm/other (<1 — pm быстрее) | RSS, pm/other (<1 — pm экономнее) |
+|---|---|---|
+| pmalloc / jemalloc 5.4.0 | 1.125 | 1.079 |
+| pmalloc / snmalloc 0.7.6 | 1.334 | 1.179 |
+| pmalloc / mimalloc 2.5.2 | 1.355 | **0.550** |
+| pmalloc / glibc 2.41 | **0.960** | 1.549 |
+| pmalloc / Google tcmalloc `9bab4db5` | 0.615* | 1.061 |
+
+<sub>* tcmalloc аномально медленный на `xmalloc-testN`, `cache-thrashN`, `cache-scratchN`, `glibc-*`, `larsonN`; см. оговорку в отчёте. Замеры сделаны в WSL2 (Debian 13.5, Linux), не на Windows. `pm` подключён через LD_PRELOAD-шим `bench/mimalloc-bench/pm-local/`.</sub>
+
 ---
 
 <a id="safe-api"></a>

@@ -1,0 +1,366 @@
+// Copyright 2019 The TCMalloc Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "gtest/gtest.h"
+#include "absl/base/attributes.h"
+#include "absl/random/random.h"
+#include "absl/types/span.h"
+#include "tcmalloc/central_freelist.h"
+#include "tcmalloc/common.h"
+#include "tcmalloc/internal/config.h"
+#include "tcmalloc/internal/size_class_info.h"
+#include "tcmalloc/parameters.h"
+#include "tcmalloc/sizemap.h"
+#include "tcmalloc/span.h"
+#include "tcmalloc/static_vars.h"
+#include "tcmalloc/tcmalloc_policy.h"
+
+namespace tcmalloc {
+namespace tcmalloc_internal {
+namespace {
+
+size_t Alignment(size_t size) {
+  size_t ret = static_cast<size_t>(kAlignment);
+  if (size >= 1024) {
+    // SizeMap::ClassIndexMaybe requires 128-byte alignment for sizes >=1024.
+    ret = 128;
+#if defined(__cpp_aligned_new) && __STDCPP_DEFAULT_NEW_ALIGNMENT__ > 8
+  } else if (size >= __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+    ret = __STDCPP_DEFAULT_NEW_ALIGNMENT__;
+#endif
+  } else if (size >= 8) {
+    ret = 8;
+  }
+
+  return ret;
+}
+
+class RunTimeSizeClassesTest : public ::testing::Test {
+ protected:
+  struct TestingSizeMap : SizeMap {
+    // Re-export as public.
+    using SizeMap::ValidSizeClasses;
+  };
+  SizeMap& m_ = tc_globals.sizemap();
+};
+
+TEST_F(RunTimeSizeClassesTest, SpanPages) {
+  for (int c = 1; c < kNumClasses; c++) {
+    const size_t max_size_in_class = m_.class_to_size(c);
+    if (max_size_in_class == 0) {
+      continue;
+    }
+    // A span of class_to_pages(c) must be able to hold at least one object.
+    EXPECT_GE(m_.class_to_pages(c).in_bytes(), max_size_in_class);
+  }
+}
+
+TEST_F(RunTimeSizeClassesTest, ValidatePagesAndBitmapCapacity) {
+  for (int c = 1; c < kNumClasses; ++c) {
+    const size_t max_size_in_class = m_.class_to_size(c);
+    if (max_size_in_class == 0) {
+      continue;
+    }
+    EXPECT_TRUE(
+        Span::IsValidSizeClass(max_size_in_class, m_.class_to_pages(c)));
+  }
+}
+
+TEST_F(RunTimeSizeClassesTest, ValidateCorrectScalingByReciprocal) {
+  // Validate that multiplying by the reciprocal works for all size classes.
+  // When converting an offset within a span into an index we avoid a
+  // division operation by scaling by the reciprocal. The test ensures
+  // that this approach works for all objects in a span, for all object
+  // sizes.
+  for (int c = 1; c < kNumClasses; ++c) {
+    const size_t max_size_in_class = m_.class_to_size(c);
+    if (max_size_in_class == 0) {
+      continue;
+    }
+    uint32_t reciprocal = CalcReciprocal(max_size_in_class);
+    const size_t objects_per_span =
+        m_.class_to_pages(c).in_bytes() / m_.class_to_size(c);
+    for (int index = 0; index < objects_per_span; index++) {
+      // Calculate the address of the object.
+      uintptr_t address = index * max_size_in_class;
+      // Calculate the index into the page using the reciprocal method.
+      uint32_t idx = OffsetToIdx(address, reciprocal);
+      // Check that the starting address back is correct.
+      ASSERT_EQ(address, idx * max_size_in_class);
+    }
+  }
+}
+
+TEST_F(RunTimeSizeClassesTest, Aligned) {
+  // Validate that each size class is properly aligned.
+  for (int c = 1; c < kNumClasses; c++) {
+    const size_t max_size_in_class = m_.class_to_size(c);
+    size_t alignment = Alignment(max_size_in_class);
+
+    EXPECT_EQ(0, max_size_in_class % alignment) << max_size_in_class;
+  }
+}
+
+TEST_F(RunTimeSizeClassesTest, Distinguishable) {
+  // Validate that the size to class lookup table is able to distinguish each
+  // size class from one another.
+  //
+  // ClassIndexMaybe provides 8 byte granularity below 1024 bytes and 128 byte
+  // granularity for larger sizes, so our chosen size classes cannot be any
+  // finer (otherwise they would map to the same entry in the lookup table).
+  //
+  // We don't check cold size classes which are intentionally duplicated.
+  const size_t num_partitions = tc_globals.active_partitions();
+  for (int partition = 0; partition < num_partitions; partition++) {
+    for (int c = (partition * kNumBaseClasses) + 1;
+         c < (partition + 1) * kNumBaseClasses; c++) {
+      const size_t max_size_in_class = m_.class_to_size(c);
+      if (max_size_in_class == 0) {
+        continue;
+      }
+      const bool malloc_only =
+          partition == 0 &&
+          Parameters::heap_partitioning_mode() == HeapPartitioningMode::kLight;
+      int class_index;
+      if (malloc_only) {
+        // In kLight mode, CppPolicy().InPartition(0) (Hot New P0) is redirected
+        // to Hot New P1. Use MallocOomPolicy + DefaultAlignPolicy since
+        // MallocPolicy's 16-byte alignment skew would skip size class 1.
+        using MallocTestPolicy =
+            TCMallocPolicy<MallocOomPolicy, DefaultAlignPolicy>;
+        class_index =
+            m_.SizeClass(MallocTestPolicy().InPartition(0), max_size_in_class);
+      } else {
+        class_index =
+            m_.SizeClass(CppPolicy().InPartition(partition), max_size_in_class);
+      }
+      EXPECT_EQ(c, class_index) << max_size_in_class;
+    }
+  }
+}
+
+TEST_F(RunTimeSizeClassesTest, WastedSpan) {
+  // Validate that each size class does not waste (number of objects) *
+  // (alignment) at the end of the span.
+  switch (tc_globals.size_class_configuration()) {
+    case SizeClassConfiguration::kReuseRelaxedBelow64:
+      // This test fails for other classes (was passing with a different span
+      // size allocation algorithm used between cl/130150125 and cl/139955211).
+      GTEST_SKIP();
+      break;
+    default:
+      break;
+  }
+  for (int c = 1; c < kNumClasses; c++) {
+    const size_t max_size_in_class = m_.class_to_size(c);
+    if (max_size_in_class == 0) {
+      continue;
+    }
+    const size_t span_size = m_.class_to_pages(c).in_bytes();
+    const size_t alignment = Alignment(max_size_in_class);
+    const size_t n_objects = span_size / max_size_in_class;
+    const size_t waste = span_size - n_objects * max_size_in_class;
+
+    EXPECT_LT(waste, n_objects * alignment) << max_size_in_class;
+  }
+}
+
+TEST_F(RunTimeSizeClassesTest, DoubleCheckedConsistency) {
+  // Validate that every size on [0, kMaxSize] maps to a size class that is
+  // neither too big nor too small.
+  for (size_t size = 0; size <= kMaxSize; size++) {
+    const int sc = m_.SizeClass(CppPolicy(), size);
+    EXPECT_GT(sc, 0) << size;
+    EXPECT_LT(sc, kNumClasses) << size;
+
+    if ((sc % kNumBaseClasses) > 1) {
+      EXPECT_GT(size, m_.class_to_size(sc - 1))
+          << "Allocating unnecessarily large class";
+    }
+
+    const size_t s = m_.class_to_size(sc);
+    EXPECT_LE(size, s);
+    EXPECT_NE(s, 0) << size;
+  }
+}
+
+TEST_F(RunTimeSizeClassesTest, NumToMove) {
+  for (int c = 1; c < kNumClasses; c++) {
+    // For non-empty size classes, we should move at least 1 object to/from each
+    // layer of the caches.
+    const size_t max_size_in_class = m_.class_to_size(c);
+    if (max_size_in_class == 0) {
+      continue;
+    }
+    EXPECT_GT(m_.num_objects_to_move(c), 0) << max_size_in_class;
+  }
+}
+
+// Tests that the size classes that use many-object spans fit in a single page.
+// This allows us to simplify the HugePageFiller's logic for many-object spans.
+TEST_F(RunTimeSizeClassesTest, DenseSpansAreOnePage) {
+  for (int c = 1; c < kNumClasses; c++) {
+    const Length in_pages = m_.class_to_pages(c);
+    const size_t span_size = in_pages.in_bytes();
+    const size_t max_size_in_class = m_.class_to_size(c);
+    if (max_size_in_class == 0) {
+      continue;
+    }
+
+    const size_t n_objects = span_size / max_size_in_class;
+    if (n_objects <= central_freelist_internal::kFewObjectsAllocMaxLimit) {
+      continue;
+    }
+
+    EXPECT_EQ(in_pages, Length(1)) << max_size_in_class;
+  }
+}
+
+TEST_F(RunTimeSizeClassesTest, MaxSize) {
+  // kMaxSize should appear as one of the size classes.  As of 10/2021, we crash
+  // during SizeClass::Init anyways, but this test exists to further document
+  // that requirement.
+  bool found = false;
+
+  for (int c = 1; c < kNumClasses; c++) {
+    // For non-empty size classes, we should move at least 1 object to/from each
+    // layer of the caches.
+    const size_t max_size_in_class = m_.class_to_size(c);
+    if (max_size_in_class == kMaxSize) {
+      found = true;
+      break;
+    }
+  }
+
+  EXPECT_TRUE(found) << "Could not find " << kMaxSize;
+}
+
+TEST_F(RunTimeSizeClassesTest, ColdSizeClasses) {
+  // Verify that none of the default size classes are considered cold size
+  // classes.
+  for (int i = 0; i < kNumClasses; i++) {
+    EXPECT_EQ(i < (kNumBaseClasses * kNormalPartitions), !IsColdSizeClass(i))
+        << i;
+  }
+}
+
+TEST_F(RunTimeSizeClassesTest, ValidateClassSizeIncreases) {
+  SizeClassInfo parsed[] = {
+      {0, 0, 0},
+      {16, kPageSize, 14},
+      {32, kPageSize, 15},
+      {kMaxSize, kMaxSize, 15},
+  };
+  EXPECT_TRUE(TestingSizeMap::ValidSizeClasses(parsed));
+
+  parsed[2].size = 8;  // Change 32 to 8
+  EXPECT_FALSE(TestingSizeMap::ValidSizeClasses(parsed));
+}
+
+TEST_F(RunTimeSizeClassesTest, ValidateClassSizeMax) {
+  SizeClassInfo parsed[] = {
+      {0, 0, 0},
+      {kMaxSize - 128, kMaxSize, 15},
+  };
+  // Last class must cover kMaxSize
+  EXPECT_FALSE(TestingSizeMap::ValidSizeClasses(parsed));
+
+  // Check Max Size is allowed 256 KiB = 262144
+  parsed[1].size = kMaxSize;
+  EXPECT_TRUE(TestingSizeMap::ValidSizeClasses(parsed));
+  // But kMaxSize + 128 is not allowed
+  parsed[1].size = kMaxSize + 128;
+  EXPECT_FALSE(TestingSizeMap::ValidSizeClasses(parsed));
+}
+
+TEST_F(RunTimeSizeClassesTest, ValidateClassSizesAlignment) {
+  SizeClassInfo parsed[] = {
+      {0, 0, 0},
+      {8, kPageSize, 14},
+      {kMaxSize, kMaxSize, 15},
+  };
+  EXPECT_TRUE(TestingSizeMap::ValidSizeClasses(parsed));
+  // Doesn't meet alignment requirements
+  parsed[1].size = 7;
+  EXPECT_FALSE(TestingSizeMap::ValidSizeClasses(parsed));
+
+  // Over 1024, expect alignment of 128 bytes.
+  // 1024 + 128 = 1152
+  parsed[1].size = 1024 + 128;
+  EXPECT_TRUE(TestingSizeMap::ValidSizeClasses(parsed));
+  // 1024 + 64 = 1088
+  parsed[1].size = 1024 + 64;
+  EXPECT_FALSE(TestingSizeMap::ValidSizeClasses(parsed));
+}
+
+TEST_F(RunTimeSizeClassesTest, ValidateBatchSize) {
+  SizeClassInfo parsed[] = {
+      {0, 0, 0},
+      {8, kPageSize, kMaxObjectsToMove},
+      {kMaxSize, kMaxSize, 15},
+  };
+  EXPECT_TRUE(TestingSizeMap::ValidSizeClasses(parsed));
+
+  ++parsed[1].num_to_move;
+  EXPECT_FALSE(TestingSizeMap::ValidSizeClasses(parsed));
+}
+
+TEST_F(RunTimeSizeClassesTest, ValidatePageSize) {
+  SizeClassInfo parsed[] = {
+      {0, 0, 0},
+      {1024, kPageSize, kMaxObjectsToMove},
+      {kMaxSize, kMaxSize, 15},
+  };
+  EXPECT_TRUE(TestingSizeMap::ValidSizeClasses(parsed));
+
+  parsed[1].bytes = Bytes(Length(255).in_bytes());
+  EXPECT_FALSE(TestingSizeMap::ValidSizeClasses(parsed));
+}
+
+TEST(SizeMapTest, ValidateConditionsForSeparateAllocsInHugePageFiller) {
+  SizeMap m;
+  // After m.Init(), SizeClass should return a size class.
+  EXPECT_TRUE(m.Init(kSizeClasses.classes));
+
+  for (int size_class = 0; size_class < kNumClasses; ++size_class) {
+    size_t object_size = m.class_to_size(size_class);
+    Length pages_per_span = m.class_to_pages(size_class);
+    size_t objects_per_span =
+        pages_per_span.in_bytes() / (object_size > 0 ? object_size : 1);
+    EXPECT_TRUE(pages_per_span.in_bytes() <= kHugePageSize / 2 ||
+                objects_per_span <=
+                    central_freelist_internal::kFewObjectsAllocMaxLimit);
+  }
+}
+
+TEST(SizeMapTest, Preinit) {
+  ABSL_CONST_INIT static SizeMap m;
+
+  for (int size_class = 0; size_class < kNumClasses; ++size_class) {
+    EXPECT_EQ(m.class_to_size(size_class), 0) << size_class;
+    EXPECT_EQ(m.class_to_pages(size_class), Length(0)) << size_class;
+    EXPECT_EQ(m.num_objects_to_move(size_class), 0) << size_class;
+  }
+}
+
+TEST(SizeMapTest, CheckAssumptions) {
+  EXPECT_TRUE(SizeMap::CheckAssumptions());
+}
+
+}  // namespace
+}  // namespace tcmalloc_internal
+}  // namespace tcmalloc
