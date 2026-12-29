@@ -15,9 +15,10 @@
 // Crash-тесты двух видов:
 //   REQ   — обязаны быть пойманы проверкой (abort/fastfail + диагностика).
 //           Провал даёт ненулевой код возврата ptype_tests.
-//   PROBE — границы защиты, зависящие от дизайна (голая ссылка после realloc,
-//           double free, wrap беззнаковых и т.п.). Результат только
-//           информационный: "caught" или "GAP", код возврата не меняют.
+//   PROBE — границы защиты, зависящие от дизайна (ref переживает пересозданный
+//           vec, warn двойного pptr::del, wrap беззнаковых и т.п.). Результат
+//           информационный: "caught" / "warn" / "abort" (без диагностики) /
+//           "GAP", код возврата не меняют. Все тесты используют только safe API.
 //
 // Допущения об API (всё взято из вашего ptype.cpp / pmalloc_bench.cpp):
 //   ptype::vec_t<int>: push, size, capacity, reserve, operator[], init-list,
@@ -27,10 +28,12 @@
 //   pmalloc::type<T>: строгий safe-тип. Ввод только через type<T>{x} (explicit, точный T),
 //                      операторы принимают type<T>, operator T() явный, смешивание с сырыми
 //                      числами запрещено на этапе компиляции (см. блок static_assert ниже)
-//   pmalloc::pm_malloc / pm_free
+//   Все crash-тесты используют только safe API: сырой pm_malloc/pm_free и голые
+//   ссылки из operator[] не используются.
 
 #include <climits>
 #include <limits>
+#include <optional>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +59,8 @@ template <class T, size_t N> using parr = pmalloc::ptype::arr_t<T, N>;
 using I32 = pmalloc::type<int32_t>;
 using I64 = pmalloc::type<int64_t>;
 using I8 = pmalloc::type<int8_t>;
+
+struct PS { int v; };
 
 // ============================================================ compile-time контракт
 // Вне шаблона невалидное выражение в requires-expression это hard error, поэтому через концепты.
@@ -348,6 +353,52 @@ static void func_reference_valid() {
   CHECK(as_i64(r1.get()) == 2);
 }
 
+struct ThrowingCtor {
+  ThrowingCtor() { throw 42; }
+};
+
+static void func_pptr_basics() {
+  auto h = pmalloc::pptr::ptr<PS>(PS{7});
+  CHECK(h.valid() && h->v == 7);
+  {
+    pmalloc::pptr::pin_guard<PS> g(h);
+    CHECK(bool(g) && g->v == 7);
+  }
+  CHECK(pmalloc::pptr::del(h));
+  CHECK(!h.valid());
+  CHECK(h.get() == nullptr);
+  {
+    pmalloc::pptr::pin_guard<PS> g(h); // на удалённом handle — пустой guard
+    CHECK(!bool(g));
+  }
+  // Двойной del через safe API: предупреждение (отключаем шум) + false
+  auto h2 = pmalloc::pptr::ptr<PS>(PS{8});
+  CHECK(pmalloc::pptr::del(h2));
+  bool warn_was = pmalloc::pptr::warn_double_free.exchange(false);
+  CHECK(!pmalloc::pptr::del(h2));
+  pmalloc::pptr::warn_double_free.store(warn_was);
+  CHECK(!h2.valid());
+}
+
+static void func_pptr_ctor_throw() {
+  int caught = 0;
+  for (int i = 0; i < 5000; ++i) {
+    try {
+      auto h = pmalloc::pptr::ptr<ThrowingCtor>();
+      (void)h;
+    } catch (int v) {
+      if (v == 42)
+        ++caught;
+    }
+  }
+  // 5000 > max_ptrs (4096): исключение конструктора не должно течь слотами
+  CHECK(caught == 5000);
+  auto h = pmalloc::pptr::ptr<PS>(PS{9});
+  CHECK(h.valid() && h->v == 9);
+  CHECK(pmalloc::pptr::del(h, 1));
+  CHECK(!h.valid());
+}
+
 static bool run_functional() {
   std::printf("== functional tests ==\n");
   func_vec_sizes();
@@ -358,6 +409,8 @@ static bool run_functional() {
   func_arith_valid<int32_t>();
   func_arith_valid<int64_t>();
   func_reference_valid();
+  func_pptr_basics();
+  func_pptr_ctor_throw();
   audit_result_types<int32_t>("int32");
   audit_result_types<int64_t>("int64");
   std::printf("  %d checks, %d failed\n\n", g_checks, g_fail);
@@ -444,6 +497,30 @@ static void c_oob_write() {
   v[i] = 5;
   use(v[0]);
 }
+static void c_oob_vec_const() {
+  const pvec v = {1, 2, 3};
+  volatile size_t i = 3;
+  use(v[i]);
+}
+static void c_oob_arr_const() {
+  const parr<int, 8> a = {1, 2, 3, 4, 5, 6, 7, 8};
+  volatile size_t i = 8;
+  use(a[i]);
+}
+static void c_oob_front_empty() {
+  pvec v;
+  use(v.front());
+}
+static void c_oob_back_empty() {
+  pvec v;
+  use(v.back());
+}
+static void c_ref_oob() {
+  pvec v = {1, 2, 3};
+  volatile size_t i = 3;
+  auto r = v.reference(i);
+  use(r.get());
+}
 
 // ---- UAF
 static void c_uaf_vec() { // как у вас: reserve -> реаллокация
@@ -461,29 +538,44 @@ static void c_uaf_push_grow() { // реаллокация через push
     v.push(pmalloc::type<int>{i});
   use(as_i64(r.get()));
 }
-static void c_uaf_destroy() { // PROBE: ссылка пережила вектор
-  auto *pv = new pmalloc::vec<pmalloc::type<int>>();
-  pv->push(pmalloc::type<int>{1});
-  auto r = pv->reference(0);
-  delete pv;
-  use(as_i64(r.get()));
+// PROBE: ref переживает уничтожение вектора (safe C++, без new/delete).
+// std::optional не освобождает память, деструктор vec_t пишет m_gen = ~0.
+static void c_uaf_optional_reset() {
+  std::optional<pvec> o;
+  o.emplace();
+  o->push(1);
+  auto r = o->reference(0);
+  o.reset();
+  use(r.get());
 }
-static void c_raw_ref_dangling() { // PROBE: голая int& после роста вектора
+// REQ (regression): ref переживает вектор, а по тому же адресу создаётся новый
+// vec. Раньше m_gen нового vec снова был 0 (ABA); теперь gen глобально уникален.
+static void c_uaf_optional_recreate() {
+  std::optional<pvec> o;
+  o.emplace();
+  o->push(1);
+  auto r = o->reference(0);
+  o.reset();
+  o.emplace();
+  o->push(99); // inline, без реаллокации -> m_gen остаётся 0
+  int &x = r.get(); // gen 0 == 0, i 0 < len 1
+  x = 123;
+  use(r.get());
+}
+// Safe-версия голой ссылки: та же ситуация (рост вектора), но через reference().
+static void c_uaf_ref_grow() {
   pvec v;
   fill(v, 4);
-  int &r = v[0];
-  fill(v, 200); // реаллокация / выход из SBO
-  r = 1234;
-  use(r);
+  auto r = v.reference(0);
+  fill(v, 200); // реаллокация / выход из SBO -> m_gen++
+  use(r.get());
 }
-static void c_double_free() { // PROBE
-  void *p = pmalloc::pm_malloc(64);
-  pmalloc::pm_free(p);
-  pmalloc::pm_free(p);
-}
-static void c_free_foreign() { // PROBE: free указателя не из pmalloc
-  int local = 0;
-  pmalloc::pm_free(&local);
+// Safe double del: pptr::del дважды — warn + false, без abort.
+static void c_pptr_double_del() {
+  auto h = pmalloc::pptr::ptr<PS>(PS{5});
+  bool first = pmalloc::pptr::del(h);
+  bool second = pmalloc::pptr::del(h);
+  use(first && !second);
 }
 
 // ---- Арифметика (pmalloc::type<T>). Только safe + safe, ввод через V{x}.
@@ -593,9 +685,14 @@ static void c_uaf_moved_from() {  // ref на источник (other.m_gen++)
   pvec a = {1, 2, 3};
   auto r = a.reference(0); pvec b = std::move(a); use(r.get());
 }
+static void c_uaf_pop_back() {
+  pvec v = {1, 2, 3};
+  auto r = v.reference(2);
+  v.pop_back();
+  use(r.get());
+}
 
 // ---- pptr
-struct PS { int v; };
 static void c_pptr_uaf() { // handle-> после del
   auto h = pmalloc::pptr::ptr<PS>(PS{5});
   pmalloc::pptr::del(h);
@@ -607,6 +704,12 @@ static void c_pptr_stale_reuse() { // старый handle после переи�
   auto h2 = pmalloc::pptr::ptr<PS>(PS{2}); // слот, скорее всего, тот же
   use(h2->v);
   use(h1->v);                              // id другой -> должен быть UAF
+}
+static void c_pptr_copy_alias_del() { // как cuaf.cpp: копия handle удаляет, оригинал ещё жив
+  auto h = pmalloc::pptr::ptr<PS>(PS{42});
+  auto alias = h;
+  pmalloc::pptr::del(alias, 1); // зануляется только копия alias
+  use(h->v);                    // в слоте id=0 -> UAF
 }
 struct CrashTest {
   const char *name;
@@ -631,6 +734,11 @@ static const CrashTest kTests[] = {
     {"oob_moved_from", c_oob_moved_from, "OOB", true, "moved-from vec[0]"},
     {"oob_shrunk_assign", c_oob_shrunk_assign, "OOB", true, "stale data after copy-assign shrink"},
     {"oob_write", c_oob_write, "OOB", true, "write v[size]"},
+    {"oob_vec_const", c_oob_vec_const, "OOB", true, "const vec_t[3] on size 3"},
+    {"oob_arr_const", c_oob_arr_const, "OOB", true, "const arr_t[8] on size 8"},
+    {"oob_front_empty", c_oob_front_empty, "OOB", true, "front() on empty vec"},
+    {"oob_back_empty", c_oob_back_empty, "OOB", true, "back() on empty vec"},
+    {"ref_oob", c_ref_oob, "OOB", true, "reference(3) on size 3"},
     // --- erase / reserve (REQ)
     {"erase_oob", c_erase_oob, "OOB", true, "erase(2,5) on size 3"},
     {"erase_oob_count", c_erase_oob_count, "OOB", true, "erase(1, SIZE_MAX)"},
@@ -645,9 +753,12 @@ static const CrashTest kTests[] = {
     {"uaf_copy_assign", c_uaf_copy_assign, "UAF", true, "reference after copy-assign"},
     {"uaf_move_assign", c_uaf_move_assign, "UAF", true, "reference on move-assign target"},
     {"uaf_moved_from", c_uaf_moved_from, "UAF", true, "reference on moved-from vec"},
+    {"uaf_pop_back", c_uaf_pop_back, "UAF", true, "reference after pop_back()"},
+    {"uaf_optional_recreate", c_uaf_optional_recreate, "UAF", true, "ref after vec recreated at same address (gen ABA)"},
     // --- pptr (REQ)
     {"pptr_uaf", c_pptr_uaf, "UAF", true, "pptr handle-> after del"},
     {"pptr_stale_reuse", c_pptr_stale_reuse, "UAF", true, "stale handle after slot reuse"},
+    {"pptr_alias_del", c_pptr_copy_alias_del, "UAF", true, "del through handle copy, use original"},
     // --- Арифметика (REQ)
     {"i32_over", [] { t_add_assign<int32_t>(INT32_MAX, 100); }, "overflow", true, "INT32_MAX += 100"},
     {"add_over", [] { t_add<int32_t>(INT32_MAX, 1); }, "overflow", true, "INT32_MAX + 1"},
@@ -669,12 +780,11 @@ static const CrashTest kTests[] = {
     {"mod_assign_zero", [] { t_mod_assign<int32_t>(1, 0); }, "overflow", true, "1 %= 0"},
     {"post_inc_over", [] { t_postinc<int32_t>(INT32_MAX); }, "overflow", true, "INT32_MAX++"},
     {"post_dec_under", [] { t_postdec<int32_t>(INT32_MIN); }, "overflow", true, "INT32_MIN--"},
-    // --- PROBE: зависит от дизайна защиты
-    {"uaf_destroy", c_uaf_destroy, "UAF", false, "reference outlives its vec"},
-    {"reserve_nomem", c_reserve_nomem, nullptr, false, "reserve(SIZE_MAX/4): pm_malloc fails"},
-    {"raw_ref_dangling", c_raw_ref_dangling, nullptr, false, "raw int& after vec growth"},
-    {"double_free", c_double_free, nullptr, false, "pm_free twice"},
-    {"free_foreign", c_free_foreign, nullptr, false, "pm_free of stack pointer"},
+    // --- PROBE: зависит от дизайна защиты (только safe API)
+    {"uaf_optional_reset", c_uaf_optional_reset, "UAF", false, "reference outlives vec (optional reset)"},
+    {"uaf_ref_grow", c_uaf_ref_grow, "UAF", false, "safe reference after vec growth"},
+    {"pptr_double_del", c_pptr_double_del, "Warn!", false, "pptr::del twice (warn, no abort)"},
+    {"reserve_nomem", c_reserve_nomem, nullptr, false, "reserve(SIZE_MAX/4): allocation fails"},
     {"div_zero", [] { t_div<int32_t>(1, 0); }, "overflow", false, "1 / 0"},
     {"u32_wrap", [] { t_sub<uint32_t>(0u, 1u); }, "overflow", false, "uint32 0 - 1 (wrap is legal C++)"},
     {"u32_add_wrap", [] { t_add<uint32_t>(UINT32_MAX, 1u); }, "overflow", false, "uint32 MAX + 1"},
@@ -682,7 +792,7 @@ static const CrashTest kTests[] = {
 
 // ============================================================ раннер
 
-enum class Outcome { Caught, HwFault, Survived, Skipped, Unknown };
+enum class Outcome { Aborted, HwFault, Survived, Skipped, Unknown };
 
 static std::string slurp(const std::string &path) {
   std::ifstream f(path, std::ios::binary);
@@ -700,7 +810,7 @@ static Outcome run_child(const char *exe, const char *mode, const std::string &o
   char buf[32];
   std::snprintf(buf, sizeof buf, "exit 0x%08X", code);
   how = buf;
-  if (code == 0xC0000409u || code == 3u) return Outcome::Caught; // fastfail / abort()
+  if (code == 0xC0000409u || code == 3u) return Outcome::Aborted; // fastfail / abort()
   if (code == 0xC0000005u || code == 0xC0000094u || code == 0xC0000095u ||
       code == 0xC00000FDu) return Outcome::HwFault;
   if (code == static_cast<unsigned>(kExitSkip)) return Outcome::Skipped;
@@ -719,7 +829,7 @@ static Outcome run_child(const char *exe, const char *mode, const std::string &o
   if (sig) std::snprintf(buf, sizeof buf, "signal %d", sig);
   else std::snprintf(buf, sizeof buf, "exit %d", code);
   how = buf;
-  if (sig == SIGABRT || sig == SIGILL || sig == SIGTRAP) return Outcome::Caught;
+  if (sig == SIGABRT || sig == SIGILL || sig == SIGTRAP) return Outcome::Aborted;
   if (sig == SIGSEGV || sig == SIGBUS || sig == SIGFPE) return Outcome::HwFault;
   if (!sig && code == kExitSkip) return Outcome::Skipped;
   if (!sig && (code == kExitSurvived || code == 0)) return Outcome::Survived;
@@ -729,7 +839,8 @@ static Outcome run_child(const char *exe, const char *mode, const std::string &o
 
 static bool run_crash_suite(const char *exe) {
   std::printf("== crash tests (each in a child process) ==\n");
-  int req_fail = 0, req_ok = 0, probe_caught = 0, probe_gap = 0, skipped = 0;
+  int req_fail = 0, req_ok = 0, probe_caught = 0, probe_warned = 0,
+      probe_aborted = 0, probe_gap = 0, skipped = 0;
 
   for (const auto &t : kTests) {
     const std::string out = std::string("ptype_out_") + t.name + ".tmp";
@@ -738,7 +849,9 @@ static bool run_crash_suite(const char *exe) {
     std::string text = slurp(out);
     std::remove(out.c_str());
 
-    bool keyword_ok = !t.keyword || text.find(t.keyword) != std::string::npos;
+    // Диагностика засчитывается только по тексту, а не по коду выхода:
+    // 0xC0000409/3 бывает и у std::abort() без сообщения (OOM и т.п.).
+    bool keyword_ok = t.keyword && text.find(t.keyword) != std::string::npos;
     const char *tag;
     std::string note;
 
@@ -746,24 +859,40 @@ static bool run_crash_suite(const char *exe) {
       tag = "SKIP";
       ++skipped;
       note = "operator not available";
-    } else if (o == Outcome::Caught && keyword_ok) {
+    } else if (o == Outcome::Aborted && keyword_ok) {
       tag = t.required ? "PASS" : "caught";
       t.required ? ++req_ok : ++probe_caught;
+    } else if (o == Outcome::Survived && !t.required && keyword_ok) {
+      tag = "warn";
+      ++probe_warned;
+      note = "diagnostic without abort (warn only)";
+    } else if (o == Outcome::Aborted) {
+      if (t.required) {
+        tag = "FAIL";
+        ++req_fail;
+        note = t.keyword ? std::string("aborted, but no '") + t.keyword + "' diagnostic"
+                         : "aborted without diagnostic";
+      } else {
+        tag = "abort";
+        ++probe_aborted;
+        note = "aborted without diagnostic (not checker)";
+      }
     } else {
-      if (o == Outcome::Caught) note = "aborted, but no '" + std::string(t.keyword) + "' diagnostic";
-      else if (o == Outcome::HwFault) note = "hardware fault, NOT caught by the checker";
+      if (o == Outcome::HwFault) note = "hardware fault, NOT caught by the checker";
       else if (o == Outcome::Survived) note = "survived (no check fired)";
       else note = "unexpected exit";
       tag = t.required ? "FAIL" : "GAP ";
       t.required ? ++req_fail : ++probe_gap;
     }
 
-    std::printf("  [%-6s] %-18s %-44s %s%s%s\n", tag, t.name, t.what, how.c_str(),
+    std::printf("  [%-6s] %-22s %-50s %s%s%s\n", tag, t.name, t.what, how.c_str(),
                 note.empty() ? "" : "  <- ", note.c_str());
   }
 
-  std::printf("\n  required: %d passed, %d failed | probes: %d caught, %d gaps | skipped: %d\n\n",
-              req_ok, req_fail, probe_caught, probe_gap, skipped);
+  std::printf("\n  required: %d passed, %d failed | probes: %d caught, %d warned, "
+              "%d abort-no-diag, %d gaps | skipped: %d\n\n",
+              req_ok, req_fail, probe_caught, probe_warned, probe_aborted,
+              probe_gap, skipped);
   return req_fail == 0;
 }
 

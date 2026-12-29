@@ -1547,9 +1547,16 @@ template <typename T, std::size_t N> struct alignas(64) arr_t {
   const T *data() const noexcept { return arr; }
 };
 
+// Global unique generation source: old ref must never match a recreated vec
+// at the same address (generation ABA).
+inline std::atomic<std::size_t> g_vec_gen{1};
+inline std::size_t next_gen() noexcept {
+    return g_vec_gen.fetch_add(1, std::memory_order_relaxed);
+}
+
 // Replacement for ptype::vec_t: .
 template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
-    std::size_t m_gen = 0;
+    std::size_t m_gen = next_gen();
 
     struct ref {
         [[noreturn]] PPTR_COLD inline void report_uaf(uint64_t idx, uint64_t id,
@@ -1733,7 +1740,7 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
         heap_free();
         ptr = np;
         m_capacity = new_cap;
-        m_gen++;
+        m_gen = next_gen();
     }
     void grow_for_one() {
         if (m_len == m_capacity) [[unlikely]] {
@@ -1756,7 +1763,7 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
         if (m_len == 0) [[unlikely]]
             report_oob(0, 0, PPTR_RETADDR());
         std::destroy_at(ptr + --m_len);
-        ++m_gen;
+        m_gen = next_gen();
     }
 
     void clear(bool fill_null_memory = 0) noexcept {
@@ -1766,7 +1773,7 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
                 std::memset(ptr, 0, m_len * sizeof(T));
         }
         m_len = 0;
-        m_gen++;
+        m_gen = next_gen();
     }
     void erase(std::size_t index, std::size_t count)
         noexcept(kTrivial || std::is_nothrow_move_assignable_v<T>) {
@@ -1784,13 +1791,13 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
             destroy_range(ptr + (m_len - count), count);
         }
         m_len -= count;
-        ++m_gen;
+        m_gen = next_gen();
     }
     void reset() noexcept {
         destroy_range(ptr, m_len);
         m_len = 0;
         back_to_inline();
-        m_gen++;
+        m_gen = next_gen();
     }
 
     vec_t& operator=(const vec_t& other) {
@@ -1817,7 +1824,7 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
                 m_len = i + 1;
             }
         }
-        m_gen++;
+        m_gen = next_gen();
         return *this;
     }
     vec_t& operator=(vec_t&& other)
@@ -1838,8 +1845,8 @@ template <typename T, std::size_t InlineCap = 32> struct alignas(64) vec_t {
         }
         m_len = other.m_len;
         other.m_len = 0;
-        m_gen++;
-        other.m_gen++;
+        m_gen = next_gen();
+        other.m_gen = next_gen();
         return *this;
     }
 };
