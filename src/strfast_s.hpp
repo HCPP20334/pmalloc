@@ -354,11 +354,15 @@ public:
     const size_t old_len = size();
     const bool alias = source_offset(s, n, off);
     const size_t new_len = detail::checked_add(old_len, n);
-    ensure_capacity(new_len);
+    grow(new_len);
 
     const char *src = alias ? storage_.data() + off : s;
-    storage_.pop_back();
-    for (size_t i = 0; i < n; ++i)
+    // Overwrite the trailing '\0' (always storage_[size()]) with the first
+    // appended char, then append the remaining bytes and a new terminator.
+    // src[0] can only alias storage_[off] with off < old_len, so this write
+    // never clobbers unread source bytes.
+    storage_[old_len] = src[0];
+    for (size_t i = 1; i < n; ++i)
       storage_.push_back(src[i]);
     storage_.push_back('\0');
     return *this;
@@ -369,10 +373,10 @@ public:
     return s ? append(s, std::strlen(s)) : *this;
   }
   string &operator+=(char c) {
-    const size_t new_len = detail::checked_add(size(), 1);
-    ensure_capacity(new_len);
-    storage_.pop_back();
-    storage_.push_back(c);
+    const size_t old_len = size();
+    const size_t new_len = detail::checked_add(old_len, 1);
+    grow(new_len);
+    storage_[old_len] = c;
     storage_.push_back('\0');
     return *this;
   }
@@ -577,6 +581,14 @@ private:
     if (want <= capacity())
       return;
     storage_.reserve(detail::checked_add(want, 1));
+  }
+
+  // Same growth policy as strfast.hpp's grow(): at least double capacity so
+  // repeated append()/operator+= stay amortized O(1) instead of O(n^2).
+  void grow(size_t need) {
+    if (need <= capacity())
+      return;
+    ensure_capacity(std::max(need, detail::checked_mul(capacity(), 2)));
   }
 
   static pos make_pos(size_t f, size_t e) noexcept {
